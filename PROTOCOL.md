@@ -45,13 +45,14 @@ Unknown keys are rejected.
   state.json
   events.jsonl
   summary.md
+  wt/
+    <hash>/
   candidates/<id>/
     candidate.json
     eval-aggregate.json
     tasks/<taskId>/
       replay-compare.json
       eval-compare.json
-      worktrees/
     reports/
       aggregate.html
       aggregate.md
@@ -59,3 +60,5 @@ Unknown keys are rejected.
     proposer-input.json
     proposer-output.json
 ```
+
+`<hash>` is `sha256(JSON.stringify([candidateId, taskId])).slice(0, 12)`. Each arm's checkout path is recorded in `tasks/<taskId>/replay-compare.json`.

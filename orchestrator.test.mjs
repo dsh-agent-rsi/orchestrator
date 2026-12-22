@@ -977,3 +977,85 @@ test('release-notes script validates tag parity, extracts exact section, and app
   })
   assert.ok(initial.notes.includes(`https://github.com/dsh-agent-rsi/orchestrator/commits/${tag}`))
 })
+
+test('taskWorktreesDir uses short deterministic wt/<12hex> path and runCampaign cleans it on resume', async () => {
+  const { taskWorktreesDir } = await import('./archive.mjs')
+  const archiveBase = join(tmpdir(), 'arch')
+  const longCand = 'candidate-' + 'c'.repeat(54)
+  const longTask = 'task-' + 't'.repeat(59)
+  const wt1 = taskWorktreesDir(archiveBase, longCand, longTask)
+  const wt1Again = taskWorktreesDir(archiveBase, longCand, longTask)
+  const wtOther = taskWorktreesDir(archiveBase, longCand, 'other-task')
+  assert.equal(wt1, wt1Again)
+  assert.notEqual(wt1, wtOther)
+  assert.equal(wt1, join(archiveBase, 'wt', wt1.split(/[\\/]/).at(-1)))
+  assert.match(wt1.split(/[\\/]/).at(-1), /^[a-f0-9]{12}$/)
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-wt-'))
+  try {
+    const archiveDir = join(dir, 'archive')
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'short-wt',
+      tasks: [{ id: longTask, sessionId: 'sess-1', at: 0, spec: 'eval.yaml' }],
+      candidates: [{ name: longCand, variant: { system: 'S1' } }],
+      repeats: 1
+    })
+    const expectedOut = taskWorktreesDir(archiveDir, longCand, longTask)
+    const seenOuts = []
+    let failFirst = true
+    const tools = {
+      runReplayJson(req) {
+        seenOuts.push(req.out)
+        assert.equal(req.out, expectedOut)
+        assert.equal(existsSync(join(archiveDir, 'wt')), true)
+        if (failFirst) {
+          failFirst = false
+          mkdirSync(req.out, { recursive: true })
+          writeFileSync(join(req.out, 'stale.txt'), 'partial\n')
+          throw new Error('simulated mid-run crash')
+        }
+        assert.equal(existsSync(req.out), false)
+        assert.equal(existsSync(join(req.out, 'stale.txt')), false)
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          arms: req.variants.map(v => ({ name: v.name, status: 'completed' })),
+          comparison: { baseline: 'baseline', deltas: [] }
+        }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: longTask,
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1, explain: 'ok' },
+            arms: [],
+            comparisons: []
+          }
+        }
+        return makeFakeAggregate(longCand)
+      },
+      runReader(_artifact, { out }) {
+        writeFileSync(out, 'ok')
+        return out
+      }
+    }
+
+    const firstRun = runCampaign(loaded, { archiveDir, tools })
+    assert.equal(firstRun.candidates.find(c => c.id === longCand).status, 'error')
+    assert.equal(existsSync(join(expectedOut, 'stale.txt')), true)
+
+    const resumed = runCampaign(loaded, { archiveDir, resume: true, tools })
+    assert.equal(resumed.candidates.find(c => c.id === longCand).status, 'admitted')
+    assert.deepEqual(seenOuts, [expectedOut, expectedOut])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+

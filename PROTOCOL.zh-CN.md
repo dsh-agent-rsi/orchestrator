@@ -45,13 +45,14 @@
   state.json
   events.jsonl
   summary.md
+  wt/
+    <hash>/
   candidates/<id>/
     candidate.json
     eval-aggregate.json
     tasks/<taskId>/
       replay-compare.json
       eval-compare.json
-      worktrees/
     reports/
       aggregate.html
       aggregate.md
@@ -59,3 +60,5 @@
     proposer-input.json
     proposer-output.json
 ```
+
+`<hash>` 为 `sha256(JSON.stringify([candidateId, taskId])).slice(0, 12)`；每个 arm 的 checkout 路径记录在 `tasks/<taskId>/replay-compare.json` 中。

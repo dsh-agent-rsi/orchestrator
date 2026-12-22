@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -249,6 +249,11 @@ export function candidateDir(archiveDir, candidateId) {
 
 export function taskDir(archiveDir, candidateId, taskId) {
   return join(candidateDir(archiveDir, candidateId), 'tasks', taskId)
+}
+
+export function taskWorktreesDir(archiveDir, candidateId, taskId) {
+  const hash = createHash('sha256').update(JSON.stringify([candidateId, taskId])).digest('hex').slice(0, 12)
+  return join(archiveDir, 'wt', hash)
 }
 
 function fmtCell(value) {

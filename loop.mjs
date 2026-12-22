@@ -1,5 +1,5 @@
 import { mkdirSync, rmSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import {
   appendArchiveEvent,
   candidateDir,
@@ -12,6 +12,7 @@ import {
   selectBestCandidate,
   selectParent,
   taskDir,
+  taskWorktreesDir,
   writeJsonAtomic,
   writeTextAtomic
 } from './archive.mjs'
@@ -194,9 +195,10 @@ function evaluateCandidate({
   try {
     for (const task of config.tasks) {
       const tDir = taskDir(archiveDir, candidateSpec.name, task.id)
-      const worktreesDir = join(tDir, 'worktrees')
+      const worktreesDir = taskWorktreesDir(archiveDir, candidateSpec.name, task.id)
       // Clear partial checkouts from any interrupted prior attempt of this candidate/task.
       rmSync(worktreesDir, { recursive: true, force: true })
+      mkdirSync(dirname(worktreesDir), { recursive: true })
       mkdirSync(tDir, { recursive: true })
 
       const replayReq = {

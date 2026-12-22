@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Placed per-task replay checkouts under a short deterministic `<archiveDir>/wt/<12hex>` directory (`taskWorktreesDir()`) instead of deeply nested `candidates/<id>/tasks/<taskId>/worktrees` paths to prevent Windows `MAX_PATH` failures on deep archive directories. Resuming a v0.2.0 archive leaves any prior `candidates/<id>/tasks/<taskId>/worktrees/` directories untouched on disk.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
