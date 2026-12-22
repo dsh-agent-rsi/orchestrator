@@ -28,7 +28,11 @@
   },
   "scripts": {
     "test": "node --test orchestrator.test.mjs",
-    "test:all": "node --test orchestrator.test.mjs"
+    "test:all": "node --test orchestrator.test.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "engines": {
     "node": ">=22"

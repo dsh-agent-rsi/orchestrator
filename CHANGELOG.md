@@ -1,11 +1,18 @@
 # Changelog
 
-## 0.1.0 - 2026-12-22
+All notable changes to `@dsh-agent-rsi/orchestrator` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-22
 
 ### Added
-- Initial release of `@dsh-agent-rsi/orchestrator` speaking strictly JSON v1 to `dsh-replay`, `dsh-eval`, and `dsh-reader`.
-- Declarative `version: 1` campaign config validation with deterministic SHA-256 `configHash`.
-- Multi-agent target discovery (`discover`) joining `inspect --tree` with `record` `subagentCheckpoints`.
-- Atomic filesystem archive (`state.json`, `events.jsonl`, per-candidate artifacts, per-round proposer logs, `summary.md`) with `--resume` support.
-- Strict null-preserving Pareto frontier, admission gates (`pass`, `improve_or_maintain`, `pareto_non_dominated`), budget caps, and parent selection policies (`best`, `pareto`, `latest_admitted`, `explore_ucb`).
-- CLI actions: `validate`, `discover`, `run`, `status`, `report`, and `--json`.
+- Initial release of `@dsh-agent-rsi/orchestrator` (`dsh-orchestrator` / `dsh-rsi-orchestrator` CLI and ESM library), speaking strictly JSON v1 to `dsh-replay`, `dsh-eval`, and `dsh-reader` with zero private sibling imports and a single runtime dependency (`yaml`).
+- Declarative `version: 1` YAML/JSON campaign configuration validation (`validate`) rejecting unknown keys, reserved candidate names (`baseline`, `seed`), forward/unknown static `parentId` references, and computing a deterministic SHA-256 `configHash`.
+- Multi-agent target discovery (`discover`) joining `dsh-replay inspect --tree` with `record` `subagentCheckpoints`, surfacing replayable isolated subagent `step/start (step 1)` targets plus `accountingComplete` (`null` when unknown) and `concurrentWriters` warnings.
+- Atomic filesystem archive (`state.json`, append-only `events.jsonl`, `candidates/<id>/candidate.json`, per-task `replay-compare.json` / `eval-compare.json`, `eval-aggregate.json`, per-round proposer logs, `reports/*.html|md`, and `summary.md`) with `--resume` retry for errored candidates and `consecutiveErrors` reset.
+- Evolutionary campaign loop (`run`) supporting static candidate batches, iterative external `proposer` loops, `effectiveVariant` inheritance with `variantDelta` tracking, isolated Reader `reportError` handling, configurable `--replay-timeout-ms` / `--eval-timeout-ms`, and budget caps (`maxRounds`, `maxCandidates`, `maxReplayCalls`, `maxConsecutiveErrors`).
+- Strict null-preserving Pareto frontier (never falling back from `null` or partial `missing > 0` tree metrics to root-only cost), admission gates (`pass`, `improve_or_maintain`, `pareto_non_dominated` with optional `minPassRate` / `maxTreeSteps` / `maxTreeOutputTokens`), and parent selection policies (`best`, `pareto`, `latest_admitted`, `explore_ucb`).
+- CLI subcommands (`validate`, `discover`, `run`, `status`, `report`, `--json`, `--version`, `--help`) with per-action allowed-key validation and automated CI/release workflows (`ci.yml`, `release.yml`).

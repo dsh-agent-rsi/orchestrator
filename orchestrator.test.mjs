@@ -475,7 +475,11 @@ test('extractCandidateMetrics strictly preserves null and partial missing > 0 wi
   assert.equal(rm.treeOutputTokens, 12)
 })
 
-test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 tasks x repeats=2 and baselineMode=parent', async () => {
+const hasSiblingEvalAndReader =
+  existsSync(resolve(here, '..', 'eval', 'cli.mjs')) &&
+  existsSync(resolve(here, '..', 'reader', 'bin', 'cli.mjs'))
+
+test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 tasks x repeats=2 and baselineMode=parent', { skip: !hasSiblingEvalAndReader }, async () => {
   const { runEvalJson, runReader } = await import('./tools.mjs')
   const dir = makeTempDir('dsh-orch-eval-int-')
   try {
@@ -574,8 +578,9 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
 })
 
 const hasDsh = spawnSync('dsh', ['--version'], { encoding: 'utf8' }).status === 0
+const canRunE2e = hasDsh && existsSync(replayCli) && existsSync(replayStream) && hasSiblingEvalAndReader
 
-test('end-to-end: discover subagent target, run orchestrator with real dsh-replay/dsh-eval/dsh-reader and proposer', { skip: !hasDsh }, () => {
+test('end-to-end: discover subagent target, run orchestrator with real dsh-replay/dsh-eval/dsh-reader and proposer', { skip: !canRunE2e }, () => {
   const sbRoot = makeTempDir('dsh-replay-test-orch-')
   try {
     const home = join(sbRoot, 'home')
@@ -705,4 +710,35 @@ test('end-to-end: discover subagent target, run orchestrator with real dsh-repla
   } finally {
     rmSync(sbRoot, { recursive: true, force: true })
   }
+})
+
+test('release-notes script validates tag parity, extracts exact section, and appends compare link', async () => {
+  const { buildReleaseNotes, extractSection, validateTagVersion } = await import('./scripts/release-notes.mjs')
+  const pkg = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
+  const changelogText = readFileSync(join(here, 'CHANGELOG.md'), 'utf8')
+  const tag = `v${pkg.version}`
+  const meta = validateTagVersion(tag, pkg.version)
+  assert.equal(meta.version, pkg.version)
+  assert.equal(meta.prerelease, false)
+  assert.throws(() => validateTagVersion('v9.9.9', pkg.version), /does not match/)
+  assert.throws(() => extractSection('## [0.1.0]\n', '0.1.0'), /empty/)
+
+  const built = buildReleaseNotes({
+    tag,
+    pkg,
+    changelogText,
+    repo: 'dsh-agent-rsi/orchestrator',
+    prevTag: 'v0.0.9'
+  })
+  assert.ok(built.notes.includes('### Added'))
+  assert.ok(built.notes.includes('https://github.com/dsh-agent-rsi/orchestrator/compare/v0.0.9...v0.1.0'))
+
+  const initial = buildReleaseNotes({
+    tag,
+    pkg,
+    changelogText,
+    repo: 'dsh-agent-rsi/orchestrator',
+    prevTag: null
+  })
+  assert.ok(initial.notes.includes(`https://github.com/dsh-agent-rsi/orchestrator/commits/${tag}`))
 })
