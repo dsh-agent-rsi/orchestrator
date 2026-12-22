@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+### Changed
+- Excluded `budget` from `configHash` so campaigns can increase `maxRounds`, `maxCandidates`, or `maxReplayCalls` and resume cleanly with `--resume` without hitting a `configHash mismatch`.
+- Updated `compareParetoPair()` to skip dimensions that are `null` on both candidates (e.g., `score` on pass/fail-only specs) while keeping one-sided `null` values and all-`null` pairs strictly `incomparable`.
+
+### Added
+- Expanded real `@dsh-agent-rsi/eval` integration test coverage to verify treatment rejection through `aggregate` alongside admission and `baselineMode: "parent"` inheritance.
+- First release published via GitHub Actions OIDC Trusted Publishing with npm provenance.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

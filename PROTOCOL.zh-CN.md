@@ -8,7 +8,7 @@
 
 | action | 参数 / 必填字段 | 说明 |
 | --- | --- | --- |
-| `validate` | `--config <FILE>` / `config` | 校验活动配置并返回确定性 `configHash` |
+| `validate` | `--config <FILE>` / `config` | 校验活动配置并返回确定性 `configHash`（不包含 `budget`，便于 `--resume` 时扩充预算） |
 | `discover` | `--id <ID>` 或 `--record <FILE>`（可选 `--store <DIR>`、`--replay-timeout-ms N`） | 调用 `dsh-replay inspect --tree` 并关联 `subagentCheckpoints`，输出可重放目标与风险告警 |
 | `run` | `--config <FILE> --archive <DIR>`（可选 `--resume`、`--replay-timeout-ms N`、`--eval-timeout-ms N`） | 执行静态候选与多轮 proposer 循环，落盘 Archive 与 Reader 报告（变体自动继承 `parentId`/`seedVariant`；Reader 渲染失败仅记录 `reportError` 而不覆写准入结果） |
 | `status` | `--archive <DIR>` | 读取 `state.json` 返回进度、前沿与候选列表 |

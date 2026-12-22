@@ -145,19 +145,22 @@ export function compareParetoPair(a, b) {
   let aBetter = false
   let bBetter = false
   let hasUnknown = false
+  let comparedDims = 0
   for (const dim of PARETO_DIMS) {
     const av = finiteOrNull(am[dim.key])
     const bv = finiteOrNull(bm[dim.key])
+    if (av === null && bv === null) continue
     if (av === null || bv === null) {
       hasUnknown = true
       continue
     }
+    comparedDims++
     const diff = (av - bv) * dim.dir
     if (diff > 0) aBetter = true
     else if (diff < 0) bBetter = true
   }
   if (aBetter && bBetter) return 'tradeoff'
-  if (hasUnknown) return 'incomparable'
+  if (hasUnknown || comparedDims === 0) return 'incomparable'
   if (aBetter && !bBetter) return 'dominates'
   if (bBetter && !aBetter) return 'dominated'
   return 'equal'

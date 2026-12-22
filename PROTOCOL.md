@@ -8,7 +8,7 @@ Pass one UTF-8 JSON object to `dsh-orchestrator --json` (or `dsh-rsi-orchestrato
 
 | action | Flags / Required fields | Description |
 | --- | --- | --- |
-| `validate` | `--config <FILE>` / `config` | Validates campaign config and returns deterministic `configHash` |
+| `validate` | `--config <FILE>` / `config` | Validates campaign config and returns deterministic `configHash` (excluding `budget`, so budget caps can be raised on `--resume`) |
 | `discover` | `--id <ID>` or `--record <FILE>` (optional `--store <DIR>`, `--replay-timeout-ms N`) | Runs `dsh-replay inspect --tree`, joins `subagentCheckpoints`, emits replayable targets and warnings |
 | `run` | `--config <FILE> --archive <DIR>` (optional `--resume`, `--replay-timeout-ms N`, `--eval-timeout-ms N`) | Runs static candidates + iterative proposer loop, persists archive and Reader reports (variant fields inherit from `parentId`/`seedVariant`; Reader failures set `reportError` without discarding admission verdicts) |
 | `status` | `--archive <DIR>` | Reads `state.json` and returns campaign progress, frontier, and candidates |

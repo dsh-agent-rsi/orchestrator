@@ -139,7 +139,15 @@ test('loadCampaignConfig validates YAML/JSON, hashes deterministically, and reje
       campaign: 'h-test',
       version: 1
     })
+    const inlineC = loadCampaignConfig({
+      candidates: [{ variant: { inject: 'b', system: 'a' }, name: 'c1' }],
+      tasks: [{ spec: '/x/eval.yaml', turn: 1, sessionId: 's1', id: 't1' }],
+      campaign: 'h-test',
+      version: 1,
+      budget: { maxRounds: 10, maxCandidates: 50, maxReplayCalls: 200 }
+    })
     assert.equal(inlineA.configHash, inlineB.configHash)
+    assert.equal(inlineA.configHash, inlineC.configHash)
 
     // Invalid cases
     assert.throws(() => loadCampaignConfig({ version: 2, campaign: 'x', tasks: [], candidates: [] }), /version/)
@@ -175,6 +183,14 @@ test('Pareto frontier preserves null non-dominance and all 4 parent selection po
   assert.equal(compareParetoPair(
     { metrics: { passRate: 1.0, score: 0.9, treeSteps: 1, treeOutputTokens: null } },
     { metrics: { passRate: 1.0, score: 0.9, treeSteps: 1, treeOutputTokens: 5 } }
+  ), 'incomparable')
+  assert.equal(compareParetoPair(
+    { metrics: { passRate: 1.0, score: null, treeSteps: 2, treeOutputTokens: 10 } },
+    { metrics: { passRate: 0.5, score: null, treeSteps: 3, treeOutputTokens: 15 } }
+  ), 'dominates')
+  assert.equal(compareParetoPair(
+    { metrics: { passRate: null, score: null, treeSteps: null, treeOutputTokens: null } },
+    { metrics: { passRate: null, score: null, treeSteps: null, treeOutputTokens: null } }
   ), 'incomparable')
 
   const frontier = computeParetoFrontier(cands)
@@ -442,6 +458,31 @@ test('runCampaign executes static batch + real external proposer loop, inherits 
     })
     assert.equal(capRes.stopReason, 'budget_exhausted')
     assert.equal(capRes.budgetUsed.replayCalls, 1)
+
+    const raisedLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'cap-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: '/tmp/spec.yaml' }],
+      candidates: [
+        { name: 'c1', variant: { system: '1' } },
+        { name: 'c2', variant: { system: '2' } }
+      ],
+      budget: { maxReplayCalls: 5 }
+    })
+    const raisedRes = runCampaign(raisedLoaded, {
+      archiveDir: capArchive,
+      resume: true,
+      tools: {
+        ...fakeTools,
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', task: 't1', baseline: 'baseline', verdict: { status: 'pass', score: 1, explain: 'ok' }, arms: [], comparisons: [] }
+          : makeFakeAggregate('c2', { passRate: 1 }),
+        runReader: (_a, { out }) => (writeFileSync(out, 'ok'), out)
+      }
+    })
+    assert.equal(raisedRes.stopReason, 'completed')
+    assert.equal(raisedRes.budgetUsed.replayCalls, 2)
+    assert.equal(raisedRes.candidateCount, 3)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -512,7 +553,8 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
       ],
       candidates: [
         { name: 'c1', hypothesis: 'first', variant: { inject: 'H1' } },
-        { name: 'c2', hypothesis: 'child of c1', parentId: 'c1', variant: { reasoningEffort: 'low' } }
+        { name: 'c2', hypothesis: 'child of c1', parentId: 'c1', variant: { reasoningEffort: 'low' } },
+        { name: 'c-fail', hypothesis: 'regresses t2', parentId: 'c1', variant: { system: 'BAD' } }
       ],
       admission: { mode: 'improve_or_maintain' },
       reports: { enabled: true, formats: ['html', 'md'] }
@@ -524,13 +566,14 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
       const arms = []
       for (const v of req.variants) {
         for (let r = 1; r <= req.repeats; r++) {
+          const isFail = v.name === 'c-fail' && req.id === 's2'
           arms.push({
             name: `${v.name}-${r}`,
             group: v.name,
             repeat: r,
             id: `sess-${++seq}`,
             status: 'completed',
-            finalText: v.name === treatName ? 'ok improved' : 'ok base',
+            finalText: isFail ? 'missing marker' : (v.name === treatName ? 'ok improved' : 'ok base'),
             steps: 1,
             modelCalls: 1,
             toolCalls: 0,
@@ -560,9 +603,10 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
       tools: { runReplayJson: fakeReplay, runEvalJson, runReader, runProposer }
     })
     assert.equal(res.status, 'completed')
-    assert.equal(res.candidates.length, 3)
+    assert.equal(res.candidates.length, 4)
     const c1 = res.candidates.find(c => c.id === 'c1')
     const c2 = res.candidates.find(c => c.id === 'c2')
+    const cFail = res.candidates.find(c => c.id === 'c-fail')
     assert.equal(c1.status, 'admitted')
     assert.equal(c1.metrics.taskCount, 2)
     assert.equal(c1.metrics.repeatCount, 4)
@@ -571,6 +615,8 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
     assert.equal(c2.variant.system, 'SEED')
     assert.equal(c2.variant.inject, 'H1')
     assert.equal(c2.variant.reasoningEffort, 'low')
+    assert.equal(cFail.status, 'rejected')
+    assert.equal(cFail.metrics.passRate, 0.5)
     assert.ok(existsSync(join(dir, 'archive', 'candidates', 'c2', 'reports', 'aggregate.html')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -728,10 +774,10 @@ test('release-notes script validates tag parity, extracts exact section, and app
     pkg,
     changelogText,
     repo: 'dsh-agent-rsi/orchestrator',
-    prevTag: 'v0.0.9'
+    prevTag: 'v0.1.0'
   })
-  assert.ok(built.notes.includes('### Added'))
-  assert.ok(built.notes.includes('https://github.com/dsh-agent-rsi/orchestrator/compare/v0.0.9...v0.1.0'))
+  assert.ok(built.notes.includes('### Changed'))
+  assert.ok(built.notes.includes(`https://github.com/dsh-agent-rsi/orchestrator/compare/v0.1.0...${tag}`))
 
   const initial = buildReleaseNotes({
     tag,

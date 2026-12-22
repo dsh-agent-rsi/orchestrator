@@ -349,9 +349,10 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     reports,
     budget
   }
+  const { budget: _budget, ...hashableConfig } = config
   return {
     config,
-    configHash: hashObject(config),
+    configHash: hashObject(hashableConfig),
     configPath,
     baseDir
   }
