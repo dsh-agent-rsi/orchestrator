@@ -17,6 +17,7 @@ import {
   runProposer,
   selectParent
 } from './index.mjs'
+import { resolveWin32Command } from './tools.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const cliPath = join(here, 'cli.mjs')
@@ -263,7 +264,10 @@ test('discoverTargets joins inspect --tree with record subagentCheckpoints and s
       }
     }
     const res = discoverTargets({ recordFile: recPath }, fakeTools)
-    assert.equal(res.root.recommendedTarget.at, 5)
+    assert.equal(res.root.strategy, 'auto')
+    assert.equal(res.root.selectedStrategy, 'task_start')
+    assert.equal(res.root.recommendedTarget.at, 1)
+    assert.equal(res.root.candidates.last_end.seq, 5)
     assert.equal(res.summary.subagentCount, 2)
     assert.equal(res.summary.replayableSubagents, 1)
     assert.equal(res.subagents[0].replayable, true)
@@ -280,9 +284,180 @@ test('discoverTargets joins inspect --tree with record subagentCheckpoints and s
       runReplayJson: () => ({ id: 'root-2', count: 1, events: [] })
     })
     assert.equal(nullDisc.summary.accountingComplete, null)
+    assert.equal(nullDisc.root.recommendedTarget, null)
+    assert.equal(nullDisc.root.selectedStrategy, null)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('discoverTargets selects before_delegation/task_start/before_failure/last_end properly and warns on post-completion last_end', async () => {
+  const { parseArgs, invoke } = await import('./cli.mjs')
+
+  // 1. Multi-agent: step 1 reads (step/end seq 6), step 2 delegates (subagent/catalog seq 9), turn ends at seq 30
+  const multiEvents = [
+    { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true },
+    { seq: 3, type: 'tool/call', turn: 1, step: 1, tool: 'read' },
+    { seq: 6, type: 'step/end', turn: 1, step: 1, hasSnapshot: true },
+    { seq: 7, type: 'step/start', turn: 1, step: 2, hasSnapshot: true },
+    { seq: 9, type: 'subagent/catalog', turn: 1, step: 2 },
+    { seq: 29, type: 'step/end', turn: 1, step: 3, hasSnapshot: true },
+    { seq: 30, type: 'turn/end', turn: 1, reason: 'completed' }
+  ]
+  const multiTools = { runReplayJson: () => ({ id: 'm1', store: '/s', count: 31, events: multiEvents, graph: { rootId: 'm1', nodes: [], edges: [{ from: 'm1', to: 'c1', parentSeq: 9 }] } }) }
+  const autoMulti = discoverTargets({ id: 'm1' }, multiTools)
+  assert.equal(autoMulti.root.selectedStrategy, 'before_delegation')
+  assert.equal(autoMulti.root.recommendedTarget.at, 6)
+  assert.equal(autoMulti.root.candidates.task_start.seq, 1)
+  assert.equal(autoMulti.root.candidates.before_delegation.seq, 6)
+  assert.equal(autoMulti.root.candidates.last_end.seq, 29)
+  assert.equal(autoMulti.root.candidates.before_failure, null)
+
+  // Explicit last_end warns about final completion inheriting prior results
+  const tailMulti = discoverTargets({ id: 'm1', strategy: 'last_end' }, multiTools)
+  assert.equal(tailMulti.root.selectedStrategy, 'last_end')
+  assert.equal(tailMulti.root.recommendedTarget.at, 29)
+  assert.ok(tailMulti.warnings.some(w => w.includes('final completion')))
+
+  // 2. Delegation in step 1: before_delegation resolves to step/start (step 1)
+  const step1DelTools = {
+    runReplayJson: () => ({
+      id: 'm2',
+      store: '/s',
+      count: 10,
+      events: [
+        { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true },
+        { seq: 3, type: 'tool/call', turn: 1, step: 1, tool: 'subagent' },
+        { seq: 8, type: 'step/end', turn: 1, step: 1, hasSnapshot: true }
+      ]
+    })
+  }
+  const step1Del = discoverTargets({ id: 'm2' }, step1DelTools)
+  assert.equal(step1Del.root.selectedStrategy, 'before_delegation')
+  assert.equal(step1Del.root.recommendedTarget.at, 1)
+
+  // 3. Single-agent with tool failure: auto picks task_start, before_failure picks seq 4, before_delegation is null + warning
+  const singleTools = {
+    runReplayJson: () => ({
+      id: 's1',
+      store: '/s',
+      count: 12,
+      events: [
+        { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true },
+        { seq: 4, type: 'step/end', turn: 1, step: 1, hasSnapshot: true },
+        { seq: 5, type: 'tool/result', turn: 1, step: 2, failed: true },
+        { seq: 10, type: 'step/end', turn: 1, step: 2, hasSnapshot: true },
+        { seq: 11, type: 'turn/end', turn: 1, reason: 'completed' }
+      ]
+    })
+  }
+  const autoSingle = discoverTargets({ id: 's1' }, singleTools)
+  assert.equal(autoSingle.root.selectedStrategy, 'task_start')
+  assert.equal(autoSingle.root.recommendedTarget.at, 1)
+  const failSingle = discoverTargets({ id: 's1', strategy: 'before_failure' }, singleTools)
+  assert.equal(failSingle.root.selectedStrategy, 'before_failure')
+  assert.equal(failSingle.root.recommendedTarget.at, 4)
+  const noDel = discoverTargets({ id: 's1', strategy: 'before_delegation' }, singleTools)
+  assert.equal(noDel.root.selectedStrategy, null)
+  assert.equal(noDel.root.recommendedTarget, null)
+  assert.ok(noDel.warnings.some(w => w.includes('No before_delegation checkpoint')))
+
+  assert.throws(() => discoverTargets({ id: 's1', strategy: 'bogus' }, singleTools), /Invalid strategy/)
+
+  // 3b. Turn 2 step/start (step: 1) wakeup must NOT be treated as task_start or before_failure
+  const wakeupTools = {
+    runReplayJson: () => ({
+      id: 'w1',
+      store: '/s',
+      count: 15,
+      events: [
+        { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: false },
+        { seq: 6, type: 'step/end', turn: 1, step: 1, hasSnapshot: true },
+        { seq: 7, type: 'turn/end', turn: 1, reason: 'completed' },
+        { seq: 8, type: 'step/start', turn: 2, step: 1, hasSnapshot: true },
+        { seq: 10, type: 'tool/result', turn: 2, step: 1, failed: true },
+        { seq: 12, type: 'step/end', turn: 2, step: 1, hasSnapshot: true }
+      ]
+    })
+  }
+  const wakeupRes = discoverTargets({ id: 'w1', strategy: 'before_failure' }, wakeupTools)
+  assert.equal(wakeupRes.root.candidates.task_start, null)
+  assert.equal(wakeupRes.root.selectedStrategy, 'before_failure')
+  assert.equal(wakeupRes.root.recommendedTarget.at, 6) // Turn 1 step/end, NOT Turn 2 step/start (seq 8)
+
+  // 4. CLI parseArgs / invoke accepts --strategy and rejects unknown field
+  const parsed = parseArgs(['discover', '--id', 'm1', '--strategy', 'before_delegation'])
+  assert.equal(parsed.strategy, 'before_delegation')
+  const viaCli = invoke(parsed, { tools: multiTools })
+  assert.equal(viaCli.root.selectedStrategy, 'before_delegation')
+  assert.throws(() => invoke({ action: 'discover', id: 'm1', bogus: true }, { tools: multiTools }), /Unknown field/)
+})
+
+test('parseWin32Shim and buildWin32CmdInvocation handle npm shims and spaced Desktop wrappers', async () => {
+  const { parseWin32Shim, buildWin32CmdInvocation } = await import('./tools.mjs')
+  const npmDir = join(tmpdir(), 'dsh-npm-bin')
+  const npmShim = [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    '"%_prog%"  "%dp0%\\node_modules\\@dsh-agent-rsi\\replay\\cli.mjs" %*'
+  ].join('\r\n')
+  const parsed = parseWin32Shim(join(npmDir, 'dsh-replay.cmd'), npmShim)
+  assert.equal(parsed, resolve(npmDir, 'node_modules/@dsh-agent-rsi/replay/cli.mjs'))
+
+  const basedirShim = '"%basedir%\\node_modules\\@dsh-agent-rsi\\eval\\cli.mjs"'
+  assert.equal(parseWin32Shim(join(npmDir, 'dsh-eval.cmd'), `node ${basedirShim}`), resolve(npmDir, 'node_modules/@dsh-agent-rsi/eval/cli.mjs'))
+
+  // REM comments, :: comments, and fixed wrapper flags must NOT match parseWin32Shim
+  assert.equal(parseWin32Shim(join(npmDir, 'p.cmd'), 'REM node "%~dp0\\old.mjs" %*\r\n"C:\\app.exe" %*'), null)
+  assert.equal(parseWin32Shim(join(npmDir, 'p.cmd'), ':: node "%~dp0\\old.mjs" %*\r\n"C:\\app.exe" %*'), null)
+  assert.equal(parseWin32Shim(join(npmDir, 'p.cmd'), '@echo off\r\nnode "%~dp0\\proposer.mjs" --preset fast %*'), null)
+
+  // Desktop wrapper without Node shim returns null -> falls back to cmd.exe invocation
+  assert.equal(parseWin32Shim('C:\\Program Files\\DeepSeek\\dsh.cmd', '@echo off\r\n"C:\\Program Files\\DeepSeek\\DeepSeek.exe" %*\r\n'), null)
+
+  const inv = buildWin32CmdInvocation('C:\\Program Files\\DeepSeek\\dsh.cmd', ['--version', '100%'])
+  assert.equal(inv.windowsVerbatimArguments, true)
+  assert.deepEqual(inv.args.slice(0, 3), ['/d', '/s', '/c'])
+  assert.equal(inv.args[3], '""C:\\Program Files\\DeepSeek\\dsh.cmd" "--version" "100"^%"""')
+
+  // Backslashes immediately before % must be doubled to prevent CommandLineToArgvW quote inversion
+  const pctInv = buildWin32CmdInvocation('dsh.cmd', ['C:\\dir\\%x --injected'])
+  assert.equal(pctInv.args[3], '""dsh.cmd" "C:\\dir\\\\"^%"x --injected""')
+
+  assert.throws(() => buildWin32CmdInvocation('dsh.cmd', ['bad"arg']), /Invalid Windows command argument/)
+  assert.throws(() => buildWin32CmdInvocation('dsh.cmd', ['bad\narg']), /Invalid Windows command argument/)
+  assert.throws(() => buildWin32CmdInvocation('dsh.cmd', ['bad\0arg']), /Invalid Windows command argument/)
+
+  // Custom ComSpec env forwarded
+  const customComSpec = buildWin32CmdInvocation('dsh.cmd', ['--version'], { env: { ComSpec: 'C:\\custom\\cmd.exe' } })
+  assert.equal(customComSpec.command, 'C:\\custom\\cmd.exe')
+
+  // Real temp .cmd/.exe resolution with platform: 'win32'
+  const winDir = makeTempDir('dsh-win32-shim-')
+  try {
+    const target = join(winDir, 'node_modules', '@dsh-agent-rsi', 'replay', 'cli.mjs')
+    mkdirSync(join(winDir, 'node_modules', '@dsh-agent-rsi', 'replay'), { recursive: true })
+    writeFileSync(target, 'export {}\n')
+    writeFileSync(join(winDir, 'dsh-replay.cmd'), npmShim)
+    const hit = resolveWin32Command(join(winDir, 'dsh-replay'), ['--json'], { platform: 'win32' })
+    assert.deepEqual(hit, { command: process.execPath, args: [target, '--json'], windowsVerbatimArguments: false })
+    rmSync(target)
+    const fallback = resolveWin32Command(join(winDir, 'dsh-replay.cmd'), ['--json'], { platform: 'win32' })
+    assert.equal(fallback.windowsVerbatimArguments, true)
+    writeFileSync(join(winDir, 'dsh-replay.exe'), '')
+    const exeHit = resolveWin32Command(join(winDir, 'dsh-replay'), ['--json'], { platform: 'win32' })
+    assert.equal(exeHit.command, join(winDir, 'dsh-replay.exe'))
+  } finally {
+    rmSync(winDir, { recursive: true, force: true })
+  }
+
+  // Non-win32 returns null
+  assert.equal(resolveWin32Command('dsh', ['--version'], { platform: 'linux' }), null)
 })
 
 test('runCampaign executes static batch + real external proposer loop, inherits variants, isolates reader errors, and retries errors on --resume', () => {
@@ -623,7 +798,21 @@ test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 ta
   }
 })
 
-const hasDsh = spawnSync('dsh', ['--version'], { encoding: 'utf8' }).status === 0
+function detectDsh() {
+  const bin = process.env.DSH_BIN || 'dsh'
+  const opts = { encoding: 'utf8', windowsHide: true }
+  if (process.platform === 'win32') {
+    const resolved = resolveWin32Command(bin, ['--version'])
+    if (resolved) {
+      return spawnSync(resolved.command, resolved.args, {
+        ...opts,
+        ...(resolved.windowsVerbatimArguments && { windowsVerbatimArguments: true })
+      }).status === 0
+    }
+  }
+  return spawnSync(bin, ['--version'], opts).status === 0
+}
+const hasDsh = detectDsh()
 const canRunE2e = hasDsh && existsSync(replayCli) && existsSync(replayStream) && hasSiblingEvalAndReader
 
 test('end-to-end: discover subagent target, run orchestrator with real dsh-replay/dsh-eval/dsh-reader and proposer', { skip: !canRunE2e }, () => {

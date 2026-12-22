@@ -12,7 +12,7 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 
 const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   validate --config <FILE>
-  discover (--id <SESSION_ID> | --record <RECORD.json>) [--store <DIR>] [--replay-bin <BIN>] [--replay-timeout-ms N]
+  discover (--id <SESSION_ID> | --record <RECORD.json>) [--store <DIR>] [--strategy auto|before_delegation|task_start|before_failure|last_end] [--replay-bin <BIN>] [--replay-timeout-ms N]
   run --config <FILE> --archive <DIR> [--resume] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   status --archive <DIR>
   report --archive <DIR> [--out <FILE>]
@@ -22,7 +22,7 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
 
 const ALLOWED_KEYS_BY_ACTION = {
   validate: new Set(['action', 'config']),
-  discover: new Set(['action', 'id', 'record', 'store', 'replayBin', 'replayTimeoutMs']),
+  discover: new Set(['action', 'id', 'record', 'store', 'strategy', 'replayBin', 'replayTimeoutMs']),
   run: new Set(['action', 'config', 'archive', 'resume', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
   status: new Set(['action', 'archive']),
   report: new Set(['action', 'archive', 'out'])
@@ -60,6 +60,7 @@ export function parseArgs(args) {
       case '--id': req.id = takeValue(rest, arg); break
       case '--store': req.store = takeValue(rest, arg); break
       case '--record': req.record = takeValue(rest, arg); break
+      case '--strategy': req.strategy = takeValue(rest, arg); break
       case '--out': req.out = takeValue(rest, arg); break
       case '--replay-bin': req.replayBin = takeValue(rest, arg); break
       case '--eval-bin': req.evalBin = takeValue(rest, arg); break
@@ -123,7 +124,8 @@ export function invoke(rawInput, { tools } = {}) {
     const result = discoverTargets({
       id: rawInput.id,
       store: rawInput.store,
-      recordFile: rawInput.record ? resolve(rawInput.record) : undefined
+      recordFile: rawInput.record ? resolve(rawInput.record) : undefined,
+      ...(rawInput.strategy !== undefined && { strategy: rawInput.strategy })
     }, activeTools)
     return {
       schemaVersion: 1,

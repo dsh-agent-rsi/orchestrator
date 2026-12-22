@@ -25,5 +25,5 @@ export {
   selectBestCandidate,
   selectParent
 } from './archive.mjs'
-export { discoverTargets } from './discover.mjs'
+export { DISCOVER_STRATEGIES, discoverTargets } from './discover.mjs'
 export { admitCandidate, runCampaign } from './loop.mjs'

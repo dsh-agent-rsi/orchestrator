@@ -1,11 +1,85 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isPlainObject, validateCandidateName, validateVariant } from './config.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const MAX_BUFFER = 64 * 1024 * 1024
+
+export function parseWin32Shim(cmdPath, content) {
+  const match = content.match(
+    /^(?!\s*(?:@?rem\b|::)).*?(?:"(?:%_prog%|(?:(?:%dp0%|%~dp0|%basedir%)[\\/])?node(?:\.exe)?)"|\bnode(?:\.exe)?)\s+"(?:%dp0%|%~dp0|%basedir%)[\\/]([^"]+\.(?:[cm]?js))"(?:[ \t]+%\*)?[ \t]*\r?$/im
+  )
+  if (!match) return null
+  const rel = match[1].replaceAll('\\', '/')
+  return resolve(dirname(cmdPath), rel)
+}
+
+export function buildWin32CmdInvocation(cmdPath, args, { env } = {}) {
+  const quote = value => {
+    const s = String(value)
+    if (/["\r\n\0]/.test(s)) throw new Error('Invalid Windows command argument')
+    return '"' + s.replace(/\\+(?=$|%)/g, '$&$&').replaceAll('%', '"^%"') + '"'
+  }
+  const cmdLine = [cmdPath, ...args].map(quote).join(' ')
+  return {
+    command: env?.ComSpec || process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    windowsVerbatimArguments: true
+  }
+}
+
+function resolveWin32Candidates(bin, env) {
+  if (isAbsolute(bin) || /[\\/]/.test(bin)) {
+    const full = resolve(bin)
+    if (/\.(?:exe|cmd|bat)$/i.test(full)) return existsSync(full) ? [full] : []
+    const withExts = ['.exe', '.cmd', '.bat'].map(ext => full + ext).filter(existsSync)
+    if (withExts.length) return withExts
+    return existsSync(full) ? [full] : []
+  }
+  const res = spawnSync('where.exe', [bin], {
+    encoding: 'utf8',
+    windowsHide: true,
+    ...(env && { env })
+  })
+  if (res.status !== 0 || !res.stdout) return []
+  return res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+}
+
+export function resolveWin32Command(bin, args, { platform = process.platform, env } = {}) {
+  if (platform !== 'win32') return null
+  const candidates = resolveWin32Candidates(bin, env)
+  const found = candidates.find(p => /\.exe$/i.test(p))
+    || candidates.find(p => /\.(?:cmd|bat)$/i.test(p))
+    || candidates[0]
+  if (!found) return null
+  if (/\.exe$/i.test(found)) return { command: found, args, windowsVerbatimArguments: false }
+  if (/\.(?:cmd|bat)$/i.test(found)) {
+    const target = parseWin32Shim(found, readFileSync(found, 'utf8'))
+    if (target && existsSync(target)) {
+      return { command: process.execPath, args: [target, ...args], windowsVerbatimArguments: false }
+    }
+    return buildWin32CmdInvocation(found, args, { env })
+  }
+  return { command: found, args, windowsVerbatimArguments: false }
+}
+
+function spawnBin(bin, args, spawnOpts) {
+  if (/\.(?:[cm]?js)$/i.test(bin) && existsSync(bin)) {
+    return spawnSync(process.execPath, [bin, ...args], spawnOpts)
+  }
+  if (process.platform === 'win32') {
+    const resolved = resolveWin32Command(bin, args, { env: spawnOpts?.env })
+    if (resolved) {
+      return spawnSync(resolved.command, resolved.args, {
+        ...spawnOpts,
+        ...(resolved.windowsVerbatimArguments && { windowsVerbatimArguments: true })
+      })
+    }
+  }
+  return spawnSync(bin, args, spawnOpts)
+}
 
 function resolveBin(name, { explicit, envVar, siblingRel }) {
   if (explicit) return explicit
@@ -16,10 +90,7 @@ function resolveBin(name, { explicit, envVar, siblingRel }) {
 }
 
 function invokeBin(bin, args, { input, timeoutMs = 600000, env } = {}) {
-  const isNodeScript = /\.(?:[cm]?js)$/i.test(bin) && existsSync(bin)
-  const cmd = isNodeScript ? process.execPath : bin
-  const cmdArgs = isNodeScript ? [bin, ...args] : args
-  const res = spawnSync(cmd, cmdArgs, {
+  const res = spawnBin(bin, args, {
     encoding: 'utf8',
     maxBuffer: MAX_BUFFER,
     timeout: timeoutMs,
@@ -156,7 +227,7 @@ export function runProposer(payload, proposerCfg, opts = {}) {
     ...(env || opts.env ? { env: { ...process.env, ...(opts.env ?? {}), ...(env ?? {}) } } : {})
   }
   const res = Array.isArray(command)
-    ? spawnSync(command[0], command.slice(1), spawnOpts)
+    ? spawnBin(command[0], command.slice(1), spawnOpts)
     : spawnSync(command, { ...spawnOpts, shell: true })
 
   if (res.error) {
