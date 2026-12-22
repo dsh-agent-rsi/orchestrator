@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+- Added `npm ci` to the `publish-npm` job in `.github/workflows/release.yml` so `prepublishOnly` (`npm test`) has `yaml` installed before `npm publish --provenance` runs.
+
 ## [0.1.1] - 2026-12-22
 
 ### Changed

@@ -110,6 +110,9 @@ jobs:
             printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ~/.npmrc
           fi
 
+      - name: Install dependencies
+        run: npm ci
+
       - name: Publish package to npm
         run: |
           npm --version

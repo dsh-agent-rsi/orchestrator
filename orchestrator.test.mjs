@@ -776,7 +776,7 @@ test('release-notes script validates tag parity, extracts exact section, and app
     repo: 'dsh-agent-rsi/orchestrator',
     prevTag: 'v0.1.0'
   })
-  assert.ok(built.notes.includes('### Changed'))
+  assert.match(built.notes, /^### (Added|Changed|Fixed)/m)
   assert.ok(built.notes.includes(`https://github.com/dsh-agent-rsi/orchestrator/compare/v0.1.0...${tag}`))
 
   const initial = buildReleaseNotes({
