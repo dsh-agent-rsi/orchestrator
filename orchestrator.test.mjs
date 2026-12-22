@@ -1,0 +1,708 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  admitCandidate,
+  compareParetoPair,
+  computeParetoFrontier,
+  createArchive,
+  discoverTargets,
+  extractCandidateMetrics,
+  loadCampaignConfig,
+  runCampaign,
+  runProposer,
+  selectParent
+} from './index.mjs'
+
+const here = fileURLToPath(new URL('.', import.meta.url))
+const cliPath = join(here, 'cli.mjs')
+const replayCli = resolve(here, '..', 'replay', 'cli.mjs')
+const replayStream = resolve(here, '..', 'replay', 'test-stream.mjs')
+
+function makeTempDir(prefix = 'dsh-orch-test-') {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+function runCli(args, { input, env } = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    ...(input !== undefined && { input }),
+    ...(env && { env: { ...process.env, ...env } })
+  })
+}
+
+function makeFakeAggregate(groupName, {
+  passRate = 1,
+  strictPassRate = passRate,
+  flaky = false,
+  score = null,
+  treeSteps = 2,
+  treeOutputTokens = 10,
+  subagentCount = 1,
+  cmpStatus = 'pass',
+  basePassRate = 0.5,
+  baseScore = null,
+  baseTreeSteps = 3,
+  baseTreeOutputTokens = 15
+} = {}) {
+  return {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/eval',
+    action: 'aggregate',
+    baseline: 'baseline',
+    taskCount: 1,
+    taskPassRule: 'all',
+    verdict: { status: cmpStatus, score: passRate, explain: `summary ${cmpStatus}` },
+    groups: {
+      baseline: {
+        name: 'baseline',
+        taskCount: 1,
+        repeatCount: 1,
+        binary: { passRate: basePassRate, strictPassRate: basePassRate, flaky: false, wilson95: { low: 0.1, high: 0.9 } },
+        scores: { 'verdict.score': { mean: baseScore } },
+        resources: {
+          steps: { mean: baseTreeSteps },
+          'usage.outputTokens': { mean: baseTreeOutputTokens },
+          'tree.steps': { mean: baseTreeSteps },
+          'tree.usage.outputTokens': { mean: baseTreeOutputTokens },
+          'subagents.count': { mean: subagentCount }
+        }
+      },
+      [groupName]: {
+        name: groupName,
+        taskCount: 1,
+        repeatCount: 1,
+        binary: { passRate, strictPassRate, flaky, wilson95: { low: 0.2, high: 1 } },
+        scores: { 'verdict.score': { mean: score } },
+        resources: {
+          steps: { mean: treeSteps },
+          'usage.outputTokens': { mean: treeOutputTokens },
+          'tree.steps': { mean: treeSteps },
+          'tree.usage.outputTokens': { mean: treeOutputTokens },
+          'subagents.count': { mean: subagentCount }
+        }
+      }
+    },
+    comparisons: [
+      {
+        name: groupName,
+        verdict: { status: cmpStatus, score: passRate, explain: `${groupName}: ${cmpStatus}` },
+        gates: []
+      }
+    ]
+  }
+}
+
+test('loadCampaignConfig validates YAML/JSON, hashes deterministically, and rejects invalid inputs', () => {
+  const dir = makeTempDir()
+  try {
+    const yamlPath = join(dir, 'campaign.yaml')
+    writeFileSync(yamlPath, [
+      'version: 1',
+      'campaign: demo-campaign',
+      'tasks:',
+      '  - id: t1',
+      '    sessionId: session-1',
+      '    at: 3',
+      '    spec: ./eval.yaml',
+      '    targetMode: subagent',
+      'candidates:',
+      '  - name: cand-a',
+      '    hypothesis: concise system prompt',
+      '    variant:',
+      '      system: Keep concise',
+      '      patch: ./patches/a.yml'
+    ].join('\n') + '\n')
+
+    const fromFile = loadCampaignConfig(yamlPath)
+    assert.equal(fromFile.config.campaign, 'demo-campaign')
+    assert.equal(fromFile.config.tasks[0].spec, join(dir, 'eval.yaml'))
+    assert.equal(fromFile.config.candidates[0].variant.patch, join(dir, 'patches', 'a.yml'))
+    assert.equal(fromFile.config.selectionPolicy, 'pareto')
+    assert.match(fromFile.configHash, /^[a-f0-9]{64}$/)
+
+    // Hash invariance across key order
+    const inlineA = loadCampaignConfig({
+      version: 1,
+      campaign: 'h-test',
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec: '/x/eval.yaml' }],
+      candidates: [{ name: 'c1', variant: { system: 'a', inject: 'b' } }]
+    })
+    const inlineB = loadCampaignConfig({
+      candidates: [{ variant: { inject: 'b', system: 'a' }, name: 'c1' }],
+      tasks: [{ spec: '/x/eval.yaml', turn: 1, sessionId: 's1', id: 't1' }],
+      campaign: 'h-test',
+      version: 1
+    })
+    assert.equal(inlineA.configHash, inlineB.configHash)
+
+    // Invalid cases
+    assert.throws(() => loadCampaignConfig({ version: 2, campaign: 'x', tasks: [], candidates: [] }), /version/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', extraKey: 1, tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }], candidates: [{ name: 'c', variant: {} }] }), /Unknown/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, turn: 1, spec: 'e' }], candidates: [{ name: 'c', variant: {} }] }), /exactly one/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }] }), /at least one candidate or a proposer/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }], candidates: [{ name: 'baseline', variant: {} }] }), /baseline/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }], candidates: [{ name: 'seed', variant: {} }] }), /seed/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }], candidates: [{ name: 'c1', parentId: 'later', variant: {} }, { name: 'later', variant: {} }] }), /parentId/)
+    assert.throws(() => loadCampaignConfig({ version: 1, campaign: 'x', tasks: [{ id: 't', sessionId: 's', at: 0, spec: 'e' }], candidates: [{ name: 'c', variant: { prompt: 'a', inject: 'b' } }] }), /both/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Pareto frontier preserves null non-dominance and all 4 parent selection policies work', () => {
+  const cands = [
+    { id: 'seed', parentId: null, status: 'seed', metrics: { passRate: 0.5, score: 0.5, treeSteps: 4, treeOutputTokens: 20 } },
+    { id: 'dominated', parentId: 'seed', status: 'admitted', metrics: { passRate: 0.5, score: 0.5, treeSteps: 5, treeOutputTokens: 25 } },
+    { id: 'fast', parentId: 'seed', status: 'admitted', metrics: { passRate: 0.7, score: 0.6, treeSteps: 2, treeOutputTokens: 10 } },
+    { id: 'accurate', parentId: 'seed', status: 'admitted', metrics: { passRate: 1.0, score: 0.9, treeSteps: 6, treeOutputTokens: 40 } },
+    { id: 'missing-tok', parentId: 'seed', status: 'admitted', metrics: { passRate: 0.9, score: 0.8, treeSteps: 1, treeOutputTokens: null } },
+    { id: 'rejected-one', parentId: 'seed', status: 'rejected', metrics: { passRate: 1.0, score: 1.0, treeSteps: 1, treeOutputTokens: 1 } }
+  ]
+
+  assert.equal(compareParetoPair(cands[2], cands[1]), 'dominates')
+  assert.equal(compareParetoPair(cands[2], cands[3]), 'tradeoff')
+  assert.equal(compareParetoPair(cands[4], cands[2]), 'incomparable')
+  assert.equal(compareParetoPair(
+    { metrics: { passRate: 1.0, score: 0.9, treeSteps: 3, treeOutputTokens: null } },
+    { metrics: { passRate: 0.9, score: 0.8, treeSteps: 1, treeOutputTokens: 5 } }
+  ), 'tradeoff')
+  assert.equal(compareParetoPair(
+    { metrics: { passRate: 1.0, score: 0.9, treeSteps: 1, treeOutputTokens: null } },
+    { metrics: { passRate: 1.0, score: 0.9, treeSteps: 1, treeOutputTokens: 5 } }
+  ), 'incomparable')
+
+  const frontier = computeParetoFrontier(cands)
+  assert.ok(frontier.includes('fast'))
+  assert.ok(frontier.includes('accurate'))
+  assert.ok(frontier.includes('missing-tok'))
+  assert.ok(!frontier.includes('dominated'))
+  assert.ok(!frontier.includes('rejected-one'))
+
+  assert.equal(selectParent(cands, 'best').id, 'accurate')
+  assert.equal(selectParent(cands, 'latest_admitted').id, 'missing-tok')
+  assert.equal(selectParent(cands, 'pareto', { round: 0 }).id, 'accurate')
+  assert.equal(selectParent(cands, 'pareto', { round: 1 }).id, 'fast')
+  assert.equal(selectParent(cands, 'pareto', { round: 2 }).id, 'missing-tok')
+
+  // UCB picks an unvisited equal-passRate candidate over a heavily visited one
+  const ucbPool = [
+    { id: 'visited', parentId: null, status: 'seed', metrics: { passRate: 0.8 } },
+    { id: 'fresh', parentId: 'visited', status: 'admitted', metrics: { passRate: 0.8 } },
+    { id: 'child-1', parentId: 'visited', status: 'rejected', metrics: { passRate: 0.2 } },
+    { id: 'child-2', parentId: 'visited', status: 'rejected', metrics: { passRate: 0.2 } },
+    { id: 'child-3', parentId: 'visited', status: 'rejected', metrics: { passRate: 0.2 } }
+  ]
+  assert.equal(selectParent(ucbPool, 'explore_ucb').id, 'fresh')
+})
+
+test('admitCandidate enforces modes, caps, and returns inconclusive on missing metrics', () => {
+  const base = { passRate: 0.5, score: 0.5, treeSteps: 4, treeOutputTokens: 20 }
+  assert.equal(admitCandidate({ passRate: 0.8, score: 0.7, treeSteps: 3, treeOutputTokens: 15 }, base, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain' }).status, 'admitted')
+  assert.equal(admitCandidate({ passRate: 0.4, score: 0.7, treeSteps: 3, treeOutputTokens: 15 }, base, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain' }).status, 'rejected')
+  assert.equal(admitCandidate({ passRate: null, score: 0.7, treeSteps: 3, treeOutputTokens: 15 }, base, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain' }).status, 'inconclusive')
+  assert.equal(admitCandidate({ passRate: 0.8, score: 0.7, treeSteps: null, treeOutputTokens: 15 }, base, { verdict: { status: 'pass' } }, { mode: 'pass', maxTreeSteps: 5 }).status, 'inconclusive')
+  assert.equal(admitCandidate({ passRate: 0.8, score: 0.7, treeSteps: 6, treeOutputTokens: 15 }, base, { verdict: { status: 'pass' } }, { mode: 'pass', maxTreeSteps: 5 }).status, 'rejected')
+  assert.equal(admitCandidate({ passRate: 0.5, score: 0.5, treeSteps: 5, treeOutputTokens: 25 }, base, { verdict: { status: 'pass' } }, { mode: 'pareto_non_dominated' }).status, 'rejected')
+  assert.equal(admitCandidate({ passRate: 0.5, score: 0.5, treeSteps: 2, treeOutputTokens: 25 }, base, { verdict: { status: 'pass' } }, { mode: 'pareto_non_dominated' }).status, 'admitted')
+})
+
+test('discoverTargets joins inspect --tree with record subagentCheckpoints and surfaces warnings', () => {
+  const dir = makeTempDir()
+  try {
+    const recPath = join(dir, 'record.json')
+    writeFileSync(recPath, JSON.stringify({
+      id: 'root-1',
+      store: '/store',
+      subagentCheckpoints: [{ id: 'sub-local', parentSession: 'root-1', depth: 1, seq: 2, turn: 1, step: 1, commit: 'a'.repeat(40) }],
+      missingCheckpoints: [{ id: 'sub-miss', seq: 2, error: 'git failed' }]
+    }))
+    const fakeTools = {
+      runReplayJson(req) {
+        assert.equal(req.action, 'inspect')
+        assert.equal(req.tree, true)
+        return {
+          id: 'root-1',
+          store: '/store',
+          count: 6,
+          events: [
+            { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true },
+            { seq: 5, type: 'step/end', turn: 1, step: 2, hasSnapshot: true }
+          ],
+          subagents: {
+            accountingComplete: false,
+            concurrentWriters: true,
+            items: [
+              { id: 'sub-local', parentId: 'root-1', depth: 1, name: 'worker', provider: 'spawn', mode: 'continuable', status: 'completed', hasLog: true, concurrentWriters: true, startTree: 'b'.repeat(40), endTree: 'c'.repeat(40) },
+              { id: 'sub-ext', parentId: 'root-1', depth: 1, mode: 'external', status: 'incomplete', hasLog: false }
+            ]
+          },
+          graph: { rootId: 'root-1', nodes: [], edges: [] }
+        }
+      }
+    }
+    const res = discoverTargets({ recordFile: recPath }, fakeTools)
+    assert.equal(res.root.recommendedTarget.at, 5)
+    assert.equal(res.summary.subagentCount, 2)
+    assert.equal(res.summary.replayableSubagents, 1)
+    assert.equal(res.subagents[0].replayable, true)
+    assert.equal(res.subagents[0].recommendedTarget.sessionId, 'sub-local')
+    assert.equal(res.subagents[0].recommendedTarget.targetMode, 'subagent')
+    assert.equal(res.subagents[1].replayable, false)
+    assert.ok(res.warnings.some(w => w.includes('accounting is incomplete')))
+    assert.ok(res.warnings.some(w => w.includes('Concurrent')))
+    assert.ok(res.warnings.some(w => w.includes('sub-miss')))
+    assert.ok(res.warnings.some(w => w.includes('sub-ext')))
+
+    // Missing accountingComplete stays null instead of coercing to true
+    const nullDisc = discoverTargets({ id: 'root-2' }, {
+      runReplayJson: () => ({ id: 'root-2', count: 1, events: [] })
+    })
+    assert.equal(nullDisc.summary.accountingComplete, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('runCampaign executes static batch + real external proposer loop, inherits variants, isolates reader errors, and retries errors on --resume', () => {
+  const dir = makeTempDir()
+  try {
+    const archiveDir = join(dir, 'archive')
+    const proposerScript = join(dir, 'proposer.mjs')
+    writeFileSync(proposerScript, [
+      "import { readFileSync } from 'node:fs'",
+      "const req = JSON.parse(readFileSync(0, 'utf8'))",
+      "if (req.round === 1) {",
+      "  console.log(JSON.stringify({ proposals: [{ name: 'prop-r1', hypothesis: 'round 1 idea', variant: { system: 'R1' } }, { name: 'static-1', variant: { system: 'DUP' } }] }))",
+      "} else {",
+      "  console.log(JSON.stringify({ proposals: [], stop: true, reason: 'done exploring' }))",
+      "}"
+    ].join('\n'))
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'loop-test',
+      seedVariant: { model: 'seed-model', reasoningEffort: 'low' },
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: '/tmp/spec.yaml', targetMode: 'subagent' }],
+      candidates: [{ name: 'static-1', hypothesis: 'seed batch', variant: { system: 'S1' } }],
+      proposer: { command: [process.execPath, proposerScript], maxProposalsPerRound: 2 },
+      admission: { mode: 'improve_or_maintain' },
+      reports: { enabled: true, formats: ['html', 'md'] },
+      budget: { maxRounds: 3, maxCandidates: 5, maxReplayCalls: 10, maxConsecutiveErrors: 2 }
+    })
+
+    const replayRequests = []
+    const fakeTools = {
+      runReplayJson(req) {
+        replayRequests.push(req)
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: req.variants.map(v => ({ name: v.name, status: 'completed' })), comparison: { baseline: 'baseline', deltas: [] } }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', task: 't1', baseline: 'baseline', verdict: { status: 'pass', score: 1, explain: 'ok' }, arms: [], comparisons: [] }
+        }
+        const idx = fakeCalls.evalAggCount++
+        const name = idx === 0 ? 'static-1' : 'prop-r1'
+        return makeFakeAggregate(name, { passRate: idx === 0 ? 0.7 : 1.0, score: idx === 0 ? 0.7 : 0.95, treeSteps: idx === 0 ? 3 : 2, treeOutputTokens: idx === 0 ? 12 : 8 })
+      },
+      runReader(artifact, { out }) {
+        if (out.includes('static-1')) throw new Error('reader boom')
+        writeFileSync(out, `rendered ${artifact.action}`)
+        return out
+      },
+      runProposer
+    }
+    const fakeCalls = { evalAggCount: 0 }
+
+    const res = runCampaign(loaded, { archiveDir, tools: fakeTools })
+    assert.equal(res.status, 'completed')
+    assert.equal(res.stopReason, 'converged')
+    assert.equal(res.candidateCount, 3) // seed + static-1 + prop-r1 (duplicate static-1 skipped)
+    assert.equal(res.bestCandidateId, 'prop-r1')
+
+    // [P1] Variant inheritance: static-1 inherits seedVariant.model and reasoningEffort
+    assert.equal(replayRequests[0].variants[0].model, 'seed-model')
+    assert.equal(replayRequests[0].variants[1].model, 'seed-model')
+    assert.equal(replayRequests[0].variants[1].system, 'S1')
+    assert.equal(replayRequests[1].variants[1].model, 'seed-model')
+    assert.equal(replayRequests[1].variants[1].system, 'R1')
+
+    // [P1] Reader failure does not flip admitted candidate to error
+    const staticCand = res.candidates.find(c => c.id === 'static-1')
+    assert.equal(staticCand.status, 'admitted')
+    assert.match(staticCand.reportError, /reader boom/)
+
+    // [Nit] Report key matches filename
+    const propCand = res.candidates.find(c => c.id === 'prop-r1')
+    assert.ok(propCand.reports['t1.replay-compare.html'].endsWith('t1.replay-compare.html'))
+    assert.ok(existsSync(join(archiveDir, 'summary.md')))
+    assert.ok(existsSync(join(archiveDir, 'events.jsonl')))
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'prop-r1', 'reports', 'aggregate.html')))
+    assert.ok(existsSync(join(archiveDir, 'rounds', '1', 'proposer-output.json')))
+
+    // Reject unknown --json fields like typo "resum"
+    const typoJson = runCli(['--json'], { input: JSON.stringify({ action: 'run', config: {}, archive: archiveDir, resum: true }) })
+    assert.equal(typoJson.status, 1)
+    assert.match(JSON.parse(typoJson.stdout).error.message, /Unknown field "resum"/)
+
+    // Reject non-string proposal hypothesis
+    const badProp = join(dir, 'bad-proposer.mjs')
+    writeFileSync(badProp, 'console.log(JSON.stringify({ proposals: [{ name: "x", hypothesis: 123, variant: {} }] }))')
+    assert.throws(() => runProposer({}, { command: [process.execPath, badProp] }), /hypothesis/)
+
+    // Resume rejects mismatched configHash
+    const otherLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'loop-test-other',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: '/tmp/spec.yaml' }],
+      candidates: [{ name: 'static-1', variant: { system: 'S1' } }]
+    })
+    assert.throws(() => createArchive(archiveDir, { campaign: 'loop-test-other', configHash: otherLoaded.configHash, resume: true }), /configHash mismatch/)
+
+    // CLI status & report & invalid JSON envelope
+    const statusRes = runCli(['status', '--archive', archiveDir])
+    assert.equal(statusRes.status, 0, statusRes.stderr)
+    const statusBody = JSON.parse(statusRes.stdout)
+    assert.equal(statusBody.producer, 'dsh-agent-rsi/orchestrator')
+    assert.equal(statusBody.bestCandidateId, 'prop-r1')
+
+    const reportOut = join(dir, 'custom-summary.md')
+    const reportRes = runCli(['report', '--archive', archiveDir, '--out', reportOut])
+    assert.equal(reportRes.status, 0, reportRes.stderr)
+    assert.ok(readFileSync(reportOut, 'utf8').includes('prop-r1'))
+
+    const badJson = runCli(['--json'], { input: '{bad' })
+    assert.equal(badJson.status, 1)
+    assert.equal(JSON.parse(badJson.stdout).producer, 'dsh-agent-rsi/orchestrator')
+
+    // [P1] Consecutive errors stop reason + --resume resets consecutiveErrors and retries errored candidates
+    const errArchive = join(dir, 'err-archive')
+    const errLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'err-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: '/tmp/spec.yaml' }],
+      candidates: [
+        { name: 'c1', variant: { system: '1' } },
+        { name: 'c2', variant: { system: '2' } },
+        { name: 'c3', variant: { system: '3' } }
+      ],
+      budget: { maxConsecutiveErrors: 2, maxReplayCalls: 10 }
+    })
+    const errRes = runCampaign(errLoaded, {
+      archiveDir: errArchive,
+      tools: { ...fakeTools, runReplayJson() { throw new Error('boom') } }
+    })
+    assert.equal(errRes.status, 'error')
+    assert.equal(errRes.stopReason, 'consecutive_errors')
+    assert.equal(errRes.budgetUsed.candidates, 2)
+
+    let retryIdx = 0
+    const resumedRes = runCampaign(errLoaded, {
+      archiveDir: errArchive,
+      resume: true,
+      tools: {
+        ...fakeTools,
+        runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: req.variants.map(v => ({ name: v.name, status: 'completed' })), comparison: { baseline: 'baseline', deltas: [] } }),
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', task: 't1', baseline: 'baseline', verdict: { status: 'pass', score: 1, explain: 'ok' }, arms: [], comparisons: [] }
+          : makeFakeAggregate(['c1', 'c2', 'c3'][retryIdx++], { passRate: 1 }),
+        runReader: (_a, { out }) => (writeFileSync(out, 'ok'), out)
+      }
+    })
+    assert.equal(resumedRes.status, 'completed')
+    assert.equal(resumedRes.candidateCount, 4) // seed + c1 + c2 + c3 (no duplicates!)
+    assert.equal(resumedRes.candidates.filter(c => c.status === 'admitted').length, 3)
+
+    // maxReplayCalls cap
+    const capArchive = join(dir, 'cap-archive')
+    const capLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'cap-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: '/tmp/spec.yaml' }],
+      candidates: [
+        { name: 'c1', variant: { system: '1' } },
+        { name: 'c2', variant: { system: '2' } }
+      ],
+      budget: { maxReplayCalls: 1 }
+    })
+    const capRes = runCampaign(capLoaded, {
+      archiveDir: capArchive,
+      tools: {
+        ...fakeTools,
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', task: 't1', baseline: 'baseline', verdict: { status: 'pass', score: 1, explain: 'ok' }, arms: [], comparisons: [] }
+          : makeFakeAggregate('c1', { passRate: 1 }),
+        runReader: (_a, { out }) => (writeFileSync(out, 'ok'), out)
+      }
+    })
+    assert.equal(capRes.stopReason, 'budget_exhausted')
+    assert.equal(capRes.budgetUsed.replayCalls, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('extractCandidateMetrics strictly preserves null and partial missing > 0 without falling back to root', () => {
+  const agg = makeFakeAggregate('cand-x', { passRate: 0.5, score: null, treeSteps: null, treeOutputTokens: null })
+  // Root counters exist (2 / 10), but tree accounting is null -> MUST remain null!
+  agg.groups['cand-x'].resources.steps = { mean: 2, missing: 0 }
+  agg.groups['cand-x'].resources['usage.outputTokens'] = { mean: 10, missing: 0 }
+  const m = extractCandidateMetrics(agg, 'cand-x')
+  assert.equal(m.passRate, 0.5)
+  assert.equal(m.score, null)
+  assert.equal(m.steps, 2)
+  assert.equal(m.outputTokens, 10)
+  assert.equal(m.treeSteps, null)
+  assert.equal(m.treeOutputTokens, null)
+
+  // Partial missing > 0 mean must also become null
+  const partialAgg = makeFakeAggregate('cand-p', { passRate: 1, treeSteps: 2, treeOutputTokens: 5 })
+  partialAgg.groups['cand-p'].resources['tree.steps'] = { mean: 2, missing: 1 }
+  const pm = extractCandidateMetrics(partialAgg, 'cand-p')
+  assert.equal(pm.treeSteps, null)
+
+  // When tree.* series is completely absent (legacy single-agent), root fallback applies
+  const rootOnlyAgg = makeFakeAggregate('cand-r', { passRate: 1, treeSteps: 4, treeOutputTokens: 12 })
+  delete rootOnlyAgg.groups['cand-r'].resources['tree.steps']
+  delete rootOnlyAgg.groups['cand-r'].resources['tree.usage.outputTokens']
+  const rm = extractCandidateMetrics(rootOnlyAgg, 'cand-r')
+  assert.equal(rm.treeSteps, 4)
+  assert.equal(rm.treeOutputTokens, 12)
+})
+
+test('integration (no dsh): real eval/cli.mjs and reader/bin/cli.mjs handle 2 tasks x repeats=2 and baselineMode=parent', async () => {
+  const { runEvalJson, runReader } = await import('./tools.mjs')
+  const dir = makeTempDir('dsh-orch-eval-int-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'task: int-task',
+      'evaluators:',
+      '  - id: completed',
+      '    type: metric',
+      '    field: status',
+      '    equals: completed',
+      '    required: true',
+      '  - id: has-ok',
+      '    type: metric',
+      '    field: finalText',
+      '    contains: ok',
+      '    required: true'
+    ].join('\n') + '\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'real-eval-int',
+      repeats: 2,
+      baselineMode: 'parent',
+      seedVariant: { system: 'SEED' },
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', at: 1, spec: specPath }
+      ],
+      candidates: [
+        { name: 'c1', hypothesis: 'first', variant: { inject: 'H1' } },
+        { name: 'c2', hypothesis: 'child of c1', parentId: 'c1', variant: { reasoningEffort: 'low' } }
+      ],
+      admission: { mode: 'improve_or_maintain' },
+      reports: { enabled: true, formats: ['html', 'md'] }
+    })
+
+    let seq = 0
+    const fakeReplay = req => {
+      const treatName = req.variants[1].name
+      const arms = []
+      for (const v of req.variants) {
+        for (let r = 1; r <= req.repeats; r++) {
+          arms.push({
+            name: `${v.name}-${r}`,
+            group: v.name,
+            repeat: r,
+            id: `sess-${++seq}`,
+            status: 'completed',
+            finalText: v.name === treatName ? 'ok improved' : 'ok base',
+            steps: 1,
+            modelCalls: 1,
+            toolCalls: 0,
+            toolErrors: 0,
+            durationMs: 10,
+            usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0 },
+            tree: { steps: 2, modelCalls: 2, toolCalls: 1, toolErrors: 0, usage: { inputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4, reasoningTokens: 1 } },
+            subagents: { count: 1, activations: 1, maxDepth: 1, failed: 0, accountingComplete: true, concurrentWriters: false }
+          })
+        }
+      }
+      return {
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/replay',
+        action: 'compare',
+        parent: req.id,
+        at: req.at,
+        boundary: 'step/end',
+        repeats: req.repeats,
+        arms,
+        comparison: { baseline: arms[0].name, deltas: [] }
+      }
+    }
+
+    const res = runCampaign(loaded, {
+      archiveDir: join(dir, 'archive'),
+      tools: { runReplayJson: fakeReplay, runEvalJson, runReader, runProposer }
+    })
+    assert.equal(res.status, 'completed')
+    assert.equal(res.candidates.length, 3)
+    const c1 = res.candidates.find(c => c.id === 'c1')
+    const c2 = res.candidates.find(c => c.id === 'c2')
+    assert.equal(c1.status, 'admitted')
+    assert.equal(c1.metrics.taskCount, 2)
+    assert.equal(c1.metrics.repeatCount, 4)
+    assert.equal(c1.metrics.treeSteps, 2)
+    assert.equal(c2.baselineId, 'c1')
+    assert.equal(c2.variant.system, 'SEED')
+    assert.equal(c2.variant.inject, 'H1')
+    assert.equal(c2.variant.reasoningEffort, 'low')
+    assert.ok(existsSync(join(dir, 'archive', 'candidates', 'c2', 'reports', 'aggregate.html')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const hasDsh = spawnSync('dsh', ['--version'], { encoding: 'utf8' }).status === 0
+
+test('end-to-end: discover subagent target, run orchestrator with real dsh-replay/dsh-eval/dsh-reader and proposer', { skip: !hasDsh }, () => {
+  const sbRoot = makeTempDir('dsh-replay-test-orch-')
+  try {
+    const home = join(sbRoot, 'home')
+    const source = join(sbRoot, 'repo')
+    const store = join(sbRoot, 'store')
+    const archiveDir = join(sbRoot, 'archive')
+    mkdirSync(join(home, 'profiles', 'headless'), { recursive: true })
+    mkdirSync(source, { recursive: true })
+    const streamPath = replayStream.replaceAll('\\', '/')
+    writeFileSync(join(home, 'profiles', 'headless', 'cordis.patch.yml'), [
+      '- id: agent-default-model',
+      '  config:',
+      '    provider: replay-offline',
+      '    model: fixture',
+      '- insert:',
+      '    - id: test-stream',
+      `      name: '${streamPath}'`
+    ].join('\n') + '\n')
+
+    const cleanEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k) && k !== 'DSH_REPLAY_STORE' && k !== 'DSH_REPLAY_COMMAND')
+    )
+    const git = args => execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', '-c', 'commit.gpgSign=false', ...args], {
+      cwd: source,
+      encoding: 'utf8',
+      env: { ...cleanEnv, GIT_AUTHOR_NAME: 'T', GIT_COMMITTER_NAME: 'T', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_EMAIL: 't@t' }
+    })
+    git(['init', '-b', 'main'])
+    writeFileSync(join(source, 'example.txt'), 'first\n')
+    git(['add', '.'])
+    git(['commit', '-m', 'init'])
+
+    const recRun = spawnSync(process.execPath, [replayCli, 'record', 'DELEGATE_SUBAGENT', '--store', store], {
+      cwd: source,
+      env: { ...cleanEnv, DSH_HOME: home },
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024
+    })
+    assert.equal(recRun.status, 0, recRun.stderr || recRun.stdout)
+    const recPath = join(sbRoot, 'recorded.json')
+    writeFileSync(recPath, recRun.stdout, 'utf8')
+
+    // 1. Discover replayable isolated subagent target via CLI
+    const discRes = runCli(['discover', '--record', recPath, '--store', store], { env: { DSH_HOME: home } })
+    assert.equal(discRes.status, 0, discRes.stderr || discRes.stdout)
+    const disc = JSON.parse(discRes.stdout)
+    assert.equal(disc.schemaVersion, 1)
+    assert.equal(disc.producer, 'dsh-agent-rsi/orchestrator')
+    assert.equal(disc.summary.replayableSubagents, 1)
+    const target = disc.subagents[0].recommendedTarget
+    assert.equal(target.targetMode, 'subagent')
+
+    // 2. Write real eval spec requiring the proposer's [TAG] prefix on isolated subagent output
+    const specPath = join(sbRoot, 'eval.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'task: subagent-tag',
+      'evaluators:',
+      '  - id: completed',
+      '    type: metric',
+      '    field: status',
+      '    equals: completed',
+      '    required: true',
+      '  - id: has-tag',
+      '    type: metric',
+      '    field: finalText',
+      '    contains: "[TAG] worker-verified-result"',
+      '    required: true'
+    ].join('\n') + '\n')
+
+    const proposerScript = join(sbRoot, 'proposer.mjs')
+    writeFileSync(proposerScript, [
+      "import { readFileSync } from 'node:fs'",
+      "const req = JSON.parse(readFileSync(0, 'utf8'))",
+      "if (req.round === 1) {",
+      "  console.log(JSON.stringify({ proposals: [{ name: 'tagged', hypothesis: 'add PREFIX_TAG directive', variant: { system: 'PREFIX_TAG: hi' } }] }))",
+      "} else {",
+      "  console.log(JSON.stringify({ proposals: [], stop: true, reason: 'target achieved' }))",
+      "}"
+    ].join('\n'))
+
+    const cfgPath = join(sbRoot, 'campaign.yaml')
+    writeFileSync(cfgPath, [
+      'version: 1',
+      'campaign: real-subagent-rsi',
+      'tasks:',
+      '  - id: sub-t1',
+      `    sessionId: ${target.sessionId}`,
+      `    at: ${target.at}`,
+      `    store: ${store}`,
+      `    spec: ${specPath}`,
+      '    maxSteps: 3',
+      '    targetMode: subagent',
+      'proposer:',
+      `  command: ["${process.execPath.replaceAll('\\', '/')}", "${proposerScript.replaceAll('\\', '/')}"]`,
+      '  maxProposalsPerRound: 1',
+      'admission:',
+      '  mode: pass',
+      'reports:',
+      '  enabled: true',
+      '  formats: [html, md]',
+      'budget:',
+      '  maxRounds: 2',
+      '  maxCandidates: 3',
+      '  maxReplayCalls: 4'
+    ].join('\n') + '\n')
+
+    const runRes = runCli(['run', '--config', cfgPath, '--archive', archiveDir], {
+      env: { ...cleanEnv, DSH_HOME: home }
+    })
+    assert.equal(runRes.status, 0, runRes.stderr || runRes.stdout)
+    const runBody = JSON.parse(runRes.stdout)
+    assert.equal(runBody.status, 'completed')
+    assert.equal(runBody.stopReason, 'converged')
+    assert.equal(runBody.bestCandidateId, 'tagged')
+    const taggedCand = runBody.candidates.find(c => c.id === 'tagged')
+    assert.equal(taggedCand.status, 'admitted')
+    assert.equal(taggedCand.metrics.passRate, 1)
+
+    const replayCmp = JSON.parse(readFileSync(join(archiveDir, 'candidates', 'tagged', 'tasks', 'sub-t1', 'replay-compare.json'), 'utf8'))
+    assert.equal(replayCmp.arms[0].validity, 'isolated_subagent_start')
+    assert.equal(replayCmp.arms[1].finalText, '[TAG] worker-verified-result')
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'tagged', 'reports', 'aggregate.html')))
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'tagged', 'reports', 'aggregate.md')))
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'tagged', 'reports', 'sub-t1.replay-compare.html')))
+    assert.ok(readFileSync(join(archiveDir, 'summary.md'), 'utf8').includes('tagged'))
+  } finally {
+    rmSync(sbRoot, { recursive: true, force: true })
+  }
+})

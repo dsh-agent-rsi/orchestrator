@@ -1,0 +1,41 @@
+{
+  "name": "@dsh-agent-rsi/orchestrator",
+  "version": "0.1.0",
+  "description": "Evolutionary RSI orchestrator, filesystem archive, and multi-agent node scheduler over DSH Replay, Eval, and Reader JSON v1.",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "dsh-orchestrator": "cli.mjs",
+    "dsh-rsi-orchestrator": "cli.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "cli.mjs",
+    "config.mjs",
+    "tools.mjs",
+    "archive.mjs",
+    "discover.mjs",
+    "loop.mjs",
+    "LICENSE",
+    "CHANGELOG.md",
+    "README.md",
+    "README.zh-CN.md",
+    "PROTOCOL.md",
+    "PROTOCOL.zh-CN.md"
+  ],
+  "dependencies": {
+    "yaml": "^2.8.0"
+  },
+  "scripts": {
+    "test": "node --test orchestrator.test.mjs",
+    "test:all": "node --test orchestrator.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dsh-agent-rsi/orchestrator.git"
+  }
+}

@@ -1,0 +1,363 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
+import { parse as parseYaml } from 'yaml'
+
+export const ACTIONS = Object.freeze(['validate', 'discover', 'run', 'status', 'report'])
+export const TARGET_MODES = Object.freeze(['root', 'subagent'])
+export const SELECTION_POLICIES = Object.freeze(['best', 'pareto', 'latest_admitted', 'explore_ucb'])
+export const BASELINE_MODES = Object.freeze(['seed', 'parent'])
+export const ADMISSION_MODES = Object.freeze(['pass', 'improve_or_maintain', 'pareto_non_dominated'])
+export const CANDIDATE_STATUSES = Object.freeze(['seed', 'admitted', 'rejected', 'inconclusive', 'error'])
+export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals'])
+export const REPORT_FORMATS = Object.freeze(['html', 'md'])
+export const VARIANT_FIELDS = Object.freeze([
+  'inject',
+  'prompt',
+  'system',
+  'patch',
+  'provider',
+  'model',
+  'reasoningEffort',
+  'maxSteps',
+  'maxTreeSteps',
+  'account'
+])
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const TOP_KEYS = new Set([
+  'version',
+  'campaign',
+  'tasks',
+  'repeats',
+  'seedVariant',
+  'candidates',
+  'proposer',
+  'selectionPolicy',
+  'baselineMode',
+  'admission',
+  'aggregateConfig',
+  'reports',
+  'budget'
+])
+const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'maxSteps', 'maxTreeSteps', 'account', 'targetMode'])
+const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'variant'])
+const PROPOSER_KEYS = new Set(['command', 'timeoutMs', 'env', 'config', 'maxProposalsPerRound'])
+const ADMISSION_KEYS = new Set(['mode', 'minPassRate', 'maxTreeSteps', 'maxTreeOutputTokens', 'requireAggregatePass'])
+const REPORTS_KEYS = new Set(['enabled', 'formats'])
+const BUDGET_KEYS = new Set(['maxRounds', 'maxCandidates', 'maxReplayCalls', 'maxConsecutiveErrors'])
+const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
+
+export function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function checkAllowedKeys(obj, allowed, label) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) throw new Error(`Unknown ${label} key: ${key}`)
+  }
+}
+
+export function assertNonEmptyString(value, label) {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
+    throw new Error(`Invalid ${label}: expected non-empty string`)
+  return value
+}
+
+function assertPositiveInt(value, label, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!Number.isSafeInteger(value) || value < min || value > max)
+    throw new Error(`Invalid ${label}: expected integer between ${min} and ${max}`)
+  return value
+}
+
+function assertNonNegativeInt(value, label, { max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > max)
+    throw new Error(`Invalid ${label}: expected integer between 0 and ${max}`)
+  return value
+}
+
+function assertEnum(value, allowed, label) {
+  if (typeof value !== 'string' || !allowed.includes(value))
+    throw new Error(`Invalid ${label}: expected one of ${allowed.join(', ')}`)
+  return value
+}
+
+export function validateCandidateName(name) {
+  assertNonEmptyString(name, 'candidate name')
+  if (!ID_RE.test(name))
+    throw new Error(`Invalid candidate name "${name}": must match ${ID_RE}`)
+  if (name === 'baseline' || name === 'seed')
+    throw new Error(`Candidate name cannot be "${name}"`)
+  return name
+}
+
+function resolveMaybeRelative(filePath, baseDir) {
+  assertNonEmptyString(filePath, 'path')
+  return isAbsolute(filePath) || !baseDir ? resolve(filePath) : resolve(baseDir, filePath)
+}
+
+export function validateVariant(variant, { baseDir = null } = {}) {
+  if (variant === undefined || variant === null) return {}
+  if (!isPlainObject(variant)) throw new Error('Invalid variant: expected object')
+  checkAllowedKeys(variant, VARIANT_KEY_SET, 'variant')
+  const clean = {}
+  for (const [key, value] of Object.entries(variant)) {
+    if (value === undefined) continue
+    if (key === 'maxSteps' || key === 'maxTreeSteps') {
+      clean[key] = assertPositiveInt(value, `variant.${key}`)
+    } else if (key === 'account') {
+      if (typeof value !== 'boolean') throw new Error('Invalid variant.account: expected boolean')
+      clean[key] = value
+    } else if (key === 'patch') {
+      clean.patch = resolveMaybeRelative(value, baseDir)
+    } else {
+      clean[key] = assertNonEmptyString(value, `variant.${key}`)
+    }
+  }
+  if (clean.prompt !== undefined && clean.inject !== undefined)
+    throw new Error('Variant cannot specify both "prompt" and "inject"')
+  return clean
+}
+
+function validateCommand(command, label) {
+  if (typeof command === 'string') return assertNonEmptyString(command, label)
+  if (Array.isArray(command) && command.length > 0 && command.every(s => typeof s === 'string' && s.length > 0 && !s.includes('\0')))
+    return [...command]
+  throw new Error(`Invalid ${label}: expected non-empty string or string array`)
+}
+
+function validateEnvMap(env, label) {
+  if (env === undefined) return undefined
+  if (!isPlainObject(env)) throw new Error(`Invalid ${label}: expected object`)
+  const out = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string') throw new Error(`Invalid ${label}.${k}: expected string`)
+    out[k] = v
+  }
+  return out
+}
+
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (isPlainObject(value)) {
+    const out = {}
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) out[key] = canonicalize(value[key])
+    }
+    return out
+  }
+  return value
+}
+
+export function hashObject(value) {
+  return createHash('sha256').update(JSON.stringify(canonicalize(value))).digest('hex')
+}
+
+function parseConfigInput(input) {
+  if (typeof input === 'string') {
+    const filePath = resolve(input)
+    const rawText = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')
+    let parsed
+    if (/\.json$/i.test(filePath)) {
+      try { parsed = JSON.parse(rawText) } catch (err) { throw new Error(`Failed to parse campaign JSON ${filePath}: ${err.message}`) }
+    } else {
+      try { parsed = parseYaml(rawText) } catch (err) { throw new Error(`Failed to parse campaign YAML ${filePath}: ${err.message}`) }
+    }
+    return { raw: parsed, configPath: filePath, baseDir: dirname(filePath) }
+  }
+  if (isPlainObject(input)) {
+    return { raw: input, configPath: null, baseDir: process.cwd() }
+  }
+  throw new Error('Campaign config must be a file path or JSON object')
+}
+
+export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPath = null } = {}) {
+  if (!isPlainObject(raw)) throw new Error('Campaign config must be a YAML/JSON object')
+  checkAllowedKeys(raw, TOP_KEYS, 'campaign config')
+  if (raw.version !== 1) throw new Error('Campaign config version must be 1')
+
+  const campaign = assertNonEmptyString(raw.campaign, 'campaign')
+  if (!ID_RE.test(campaign))
+    throw new Error(`Invalid campaign "${campaign}": must match ${ID_RE}`)
+
+  if (!Array.isArray(raw.tasks) || raw.tasks.length === 0)
+    throw new Error('Campaign config requires a non-empty tasks array')
+  const seenTaskIds = new Set()
+  const tasks = raw.tasks.map((entry, idx) => {
+    const label = `tasks[${idx}]`
+    if (!isPlainObject(entry)) throw new Error(`Invalid ${label}: expected object`)
+    checkAllowedKeys(entry, TASK_KEYS, label)
+    const id = assertNonEmptyString(entry.id, `${label}.id`)
+    if (!ID_RE.test(id)) throw new Error(`Invalid ${label}.id "${id}": must match ${ID_RE}`)
+    if (seenTaskIds.has(id)) throw new Error(`Duplicate task id: ${id}`)
+    seenTaskIds.add(id)
+    const sessionId = assertNonEmptyString(entry.sessionId, `${label}.sessionId`)
+    const hasAt = entry.at !== undefined
+    const hasTurn = entry.turn !== undefined
+    if (hasAt === hasTurn) throw new Error(`${label} must specify exactly one of "at" or "turn"`)
+    const at = hasAt ? assertNonNegativeInt(entry.at, `${label}.at`) : undefined
+    const turn = hasTurn ? assertPositiveInt(entry.turn, `${label}.turn`) : undefined
+    const spec = resolveMaybeRelative(entry.spec, baseDir)
+    const store = entry.store !== undefined ? resolveMaybeRelative(entry.store, baseDir) : undefined
+    const maxSteps = entry.maxSteps !== undefined ? assertPositiveInt(entry.maxSteps, `${label}.maxSteps`) : undefined
+    const maxTreeSteps = entry.maxTreeSteps !== undefined ? assertPositiveInt(entry.maxTreeSteps, `${label}.maxTreeSteps`) : undefined
+    if (entry.account !== undefined && typeof entry.account !== 'boolean')
+      throw new Error(`Invalid ${label}.account: expected boolean`)
+    const targetMode = entry.targetMode !== undefined ? assertEnum(entry.targetMode, TARGET_MODES, `${label}.targetMode`) : 'root'
+    return {
+      id,
+      sessionId,
+      ...(at !== undefined && { at }),
+      ...(turn !== undefined && { turn }),
+      ...(store !== undefined && { store }),
+      spec,
+      ...(maxSteps !== undefined && { maxSteps }),
+      ...(maxTreeSteps !== undefined && { maxTreeSteps }),
+      ...(entry.account !== undefined && { account: entry.account }),
+      targetMode
+    }
+  })
+
+  const repeats = raw.repeats !== undefined ? assertPositiveInt(raw.repeats, 'repeats', { min: 1, max: 20 }) : 1
+  const seedVariant = validateVariant(raw.seedVariant, { baseDir })
+
+  let candidates = []
+  if (raw.candidates !== undefined) {
+    if (!Array.isArray(raw.candidates)) throw new Error('Invalid candidates: expected array')
+    const seenNames = new Set()
+    candidates = raw.candidates.map((entry, idx) => {
+      const label = `candidates[${idx}]`
+      if (!isPlainObject(entry)) throw new Error(`Invalid ${label}: expected object`)
+      checkAllowedKeys(entry, CANDIDATE_KEYS, label)
+      const name = validateCandidateName(entry.name)
+      if (seenNames.has(name)) throw new Error(`Duplicate candidate name: ${name}`)
+      const hypothesis = entry.hypothesis !== undefined ? assertNonEmptyString(entry.hypothesis, `${label}.hypothesis`) : null
+      const parentId = entry.parentId !== undefined ? assertNonEmptyString(entry.parentId, `${label}.parentId`) : 'seed'
+      if (parentId !== 'seed' && !seenNames.has(parentId)) {
+        throw new Error(`Invalid ${label}.parentId "${parentId}": must be "seed" or an earlier candidate name`)
+      }
+      seenNames.add(name)
+      const variant = validateVariant(entry.variant, { baseDir })
+      return { name, hypothesis, parentId, variant }
+    })
+  }
+
+  let proposer = null
+  if (raw.proposer !== undefined && raw.proposer !== null) {
+    if (!isPlainObject(raw.proposer)) throw new Error('Invalid proposer: expected object')
+    checkAllowedKeys(raw.proposer, PROPOSER_KEYS, 'proposer')
+    const command = validateCommand(raw.proposer.command, 'proposer.command')
+    const timeoutMs = raw.proposer.timeoutMs !== undefined
+      ? assertPositiveInt(raw.proposer.timeoutMs, 'proposer.timeoutMs', { min: 1, max: 3600000 })
+      : 120000
+    const env = validateEnvMap(raw.proposer.env, 'proposer.env')
+    if (raw.proposer.config !== undefined && !isPlainObject(raw.proposer.config))
+      throw new Error('Invalid proposer.config: expected object')
+    const maxProposalsPerRound = raw.proposer.maxProposalsPerRound !== undefined
+      ? assertPositiveInt(raw.proposer.maxProposalsPerRound, 'proposer.maxProposalsPerRound', { min: 1, max: 20 })
+      : 2
+    proposer = {
+      command,
+      timeoutMs,
+      ...(env && { env }),
+      config: raw.proposer.config ?? {},
+      maxProposalsPerRound
+    }
+  }
+
+  if (candidates.length === 0 && !proposer)
+    throw new Error('Campaign config must specify at least one candidate or a proposer')
+
+  const selectionPolicy = raw.selectionPolicy !== undefined
+    ? assertEnum(raw.selectionPolicy, SELECTION_POLICIES, 'selectionPolicy')
+    : 'pareto'
+  const baselineMode = raw.baselineMode !== undefined
+    ? assertEnum(raw.baselineMode, BASELINE_MODES, 'baselineMode')
+    : 'seed'
+
+  let admission = { mode: 'improve_or_maintain', requireAggregatePass: false }
+  if (raw.admission !== undefined) {
+    if (!isPlainObject(raw.admission)) throw new Error('Invalid admission: expected object')
+    checkAllowedKeys(raw.admission, ADMISSION_KEYS, 'admission')
+    const mode = raw.admission.mode !== undefined
+      ? assertEnum(raw.admission.mode, ADMISSION_MODES, 'admission.mode')
+      : 'improve_or_maintain'
+    admission = { mode, requireAggregatePass: raw.admission.requireAggregatePass ?? false }
+    if (typeof admission.requireAggregatePass !== 'boolean')
+      throw new Error('Invalid admission.requireAggregatePass: expected boolean')
+    if (raw.admission.minPassRate !== undefined) {
+      if (typeof raw.admission.minPassRate !== 'number' || !Number.isFinite(raw.admission.minPassRate) || raw.admission.minPassRate < 0 || raw.admission.minPassRate > 1)
+        throw new Error('Invalid admission.minPassRate: expected finite number between 0 and 1')
+      admission.minPassRate = raw.admission.minPassRate
+    }
+    if (raw.admission.maxTreeSteps !== undefined) {
+      if (typeof raw.admission.maxTreeSteps !== 'number' || !Number.isFinite(raw.admission.maxTreeSteps) || raw.admission.maxTreeSteps <= 0)
+        throw new Error('Invalid admission.maxTreeSteps: expected positive finite number')
+      admission.maxTreeSteps = raw.admission.maxTreeSteps
+    }
+    if (raw.admission.maxTreeOutputTokens !== undefined) {
+      if (typeof raw.admission.maxTreeOutputTokens !== 'number' || !Number.isFinite(raw.admission.maxTreeOutputTokens) || raw.admission.maxTreeOutputTokens < 0)
+        throw new Error('Invalid admission.maxTreeOutputTokens: expected non-negative finite number')
+      admission.maxTreeOutputTokens = raw.admission.maxTreeOutputTokens
+    }
+  }
+
+  let aggregateConfig = null
+  if (raw.aggregateConfig !== undefined && raw.aggregateConfig !== null) {
+    aggregateConfig = typeof raw.aggregateConfig === 'string'
+      ? resolveMaybeRelative(raw.aggregateConfig, baseDir)
+      : (isPlainObject(raw.aggregateConfig)
+          ? raw.aggregateConfig
+          : (() => { throw new Error('Invalid aggregateConfig: expected path string or object') })())
+  }
+
+  let reports = { enabled: true, formats: ['html', 'md'] }
+  if (raw.reports !== undefined) {
+    if (!isPlainObject(raw.reports)) throw new Error('Invalid reports: expected object')
+    checkAllowedKeys(raw.reports, REPORTS_KEYS, 'reports')
+    const enabled = raw.reports.enabled ?? true
+    if (typeof enabled !== 'boolean') throw new Error('Invalid reports.enabled: expected boolean')
+    const formats = raw.reports.formats ?? ['html', 'md']
+    if (!Array.isArray(formats) || formats.length === 0)
+      throw new Error('Invalid reports.formats: expected non-empty array')
+    const uniqueFormats = [...new Set(formats.map((f, i) => assertEnum(f, REPORT_FORMATS, `reports.formats[${i}]`)))]
+    reports = { enabled, formats: uniqueFormats }
+  }
+
+  const rawBudget = raw.budget ?? {}
+  if (!isPlainObject(rawBudget)) throw new Error('Invalid budget: expected object')
+  checkAllowedKeys(rawBudget, BUDGET_KEYS, 'budget')
+  const budget = {
+    maxRounds: rawBudget.maxRounds !== undefined ? assertNonNegativeInt(rawBudget.maxRounds, 'budget.maxRounds') : (proposer ? 3 : 0),
+    maxCandidates: rawBudget.maxCandidates !== undefined ? assertPositiveInt(rawBudget.maxCandidates, 'budget.maxCandidates') : 20,
+    maxReplayCalls: rawBudget.maxReplayCalls !== undefined ? assertPositiveInt(rawBudget.maxReplayCalls, 'budget.maxReplayCalls') : 100,
+    maxConsecutiveErrors: rawBudget.maxConsecutiveErrors !== undefined ? assertPositiveInt(rawBudget.maxConsecutiveErrors, 'budget.maxConsecutiveErrors') : 3
+  }
+
+  const config = {
+    version: 1,
+    campaign,
+    tasks,
+    repeats,
+    seedVariant,
+    candidates,
+    proposer,
+    selectionPolicy,
+    baselineMode,
+    admission,
+    aggregateConfig,
+    reports,
+    budget
+  }
+  return {
+    config,
+    configHash: hashObject(config),
+    configPath,
+    baseDir
+  }
+}
+
+export function loadCampaignConfig(input) {
+  const { raw, configPath, baseDir } = parseConfigInput(input)
+  return validateCampaignConfig(raw, { configPath, baseDir })
+}

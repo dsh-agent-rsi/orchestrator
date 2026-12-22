@@ -1,0 +1,217 @@
+#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { loadArchive, renderArchiveSummaryMd, writeTextAtomic } from './archive.mjs'
+import { ACTIONS, assertNonEmptyString, loadCampaignConfig } from './config.mjs'
+import { discoverTargets } from './discover.mjs'
+import { runCampaign } from './loop.mjs'
+import { createDefaultTools } from './tools.mjs'
+
+const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+
+const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
+  validate --config <FILE>
+  discover (--id <SESSION_ID> | --record <RECORD.json>) [--store <DIR>] [--replay-bin <BIN>] [--replay-timeout-ms N]
+  run --config <FILE> --archive <DIR> [--resume] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  status --archive <DIR>
+  report --archive <DIR> [--out <FILE>]
+  --json     Read one UTF-8 JSON request from stdin. See PROTOCOL.md.
+  --version  Print version.
+  --help     Print help.`
+
+const ALLOWED_KEYS_BY_ACTION = {
+  validate: new Set(['action', 'config']),
+  discover: new Set(['action', 'id', 'record', 'store', 'replayBin', 'replayTimeoutMs']),
+  run: new Set(['action', 'config', 'archive', 'resume', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  status: new Set(['action', 'archive']),
+  report: new Set(['action', 'archive', 'out'])
+}
+
+function parsePositiveIntFlag(raw, flag) {
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`Invalid ${flag}: expected positive integer`)
+  return n
+}
+
+function takeValue(args, flag) {
+  const value = args.shift()
+  if (value === undefined) throw new Error(`Missing value for ${flag}`)
+  return value
+}
+
+export function parseArgs(args) {
+  if (args.length === 1 && args[0] === '--json') {
+    const raw = readFileSync(0, 'utf8').replace(/^\uFEFF/, '')
+    try { return JSON.parse(raw) } catch { throw new Error('Expected one UTF-8 JSON object on stdin') }
+  }
+  const rest = [...args]
+  const action = rest.shift()
+  if (!action || action === '--help' || action === '-h') return { action: 'help' }
+  if (action === '--version' || action === '-v') return { action: 'version' }
+  if (!ACTIONS.includes(action)) throw new Error(`Unknown action: ${action}`)
+
+  const req = { action }
+  while (rest.length > 0) {
+    const arg = rest.shift()
+    switch (arg) {
+      case '--config': req.config = takeValue(rest, arg); break
+      case '--archive': req.archive = takeValue(rest, arg); break
+      case '--id': req.id = takeValue(rest, arg); break
+      case '--store': req.store = takeValue(rest, arg); break
+      case '--record': req.record = takeValue(rest, arg); break
+      case '--out': req.out = takeValue(rest, arg); break
+      case '--replay-bin': req.replayBin = takeValue(rest, arg); break
+      case '--eval-bin': req.evalBin = takeValue(rest, arg); break
+      case '--reader-bin': req.readerBin = takeValue(rest, arg); break
+      case '--replay-timeout-ms': req.replayTimeoutMs = parsePositiveIntFlag(takeValue(rest, arg), arg); break
+      case '--eval-timeout-ms': req.evalTimeoutMs = parsePositiveIntFlag(takeValue(rest, arg), arg); break
+      case '--resume': req.resume = true; break
+      default: throw new Error(`Unknown option: ${arg}`)
+    }
+  }
+  return req
+}
+
+export function invoke(rawInput, { tools } = {}) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    throw new Error('Request must be a JSON object')
+  }
+  const { action } = rawInput
+  if (!ACTIONS.includes(action)) throw new Error(`Unsupported action: ${String(action)}`)
+  const allowed = ALLOWED_KEYS_BY_ACTION[action]
+  for (const key of Object.keys(rawInput)) {
+    if (!allowed.has(key)) throw new Error(`Unknown field "${key}" for action "${action}"`)
+  }
+  if (rawInput.replayTimeoutMs !== undefined && (!Number.isSafeInteger(rawInput.replayTimeoutMs) || rawInput.replayTimeoutMs < 1)) {
+    throw new Error('Invalid replayTimeoutMs: expected positive integer')
+  }
+  if (rawInput.evalTimeoutMs !== undefined && (!Number.isSafeInteger(rawInput.evalTimeoutMs) || rawInput.evalTimeoutMs < 1)) {
+    throw new Error('Invalid evalTimeoutMs: expected positive integer')
+  }
+
+  const activeTools = tools ?? createDefaultTools({
+    replayBin: rawInput.replayBin,
+    evalBin: rawInput.evalBin,
+    readerBin: rawInput.readerBin,
+    replayTimeoutMs: rawInput.replayTimeoutMs,
+    evalTimeoutMs: rawInput.evalTimeoutMs
+  })
+
+  if (action === 'validate') {
+    if (rawInput.config === undefined) throw new Error('validate requires "config"')
+    const loaded = loadCampaignConfig(rawInput.config)
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'validate',
+      valid: true,
+      campaign: loaded.config.campaign,
+      configHash: loaded.configHash,
+      configPath: loaded.configPath,
+      taskCount: loaded.config.tasks.length,
+      candidateCount: loaded.config.candidates.length,
+      hasProposer: Boolean(loaded.config.proposer),
+      selectionPolicy: loaded.config.selectionPolicy,
+      baselineMode: loaded.config.baselineMode,
+      budget: loaded.config.budget
+    }
+  }
+
+  if (action === 'discover') {
+    if (!rawInput.id && !rawInput.record) throw new Error('discover requires "id" or "record"')
+    const result = discoverTargets({
+      id: rawInput.id,
+      store: rawInput.store,
+      recordFile: rawInput.record ? resolve(rawInput.record) : undefined
+    }, activeTools)
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'discover',
+      ...result
+    }
+  }
+
+  if (action === 'run') {
+    if (rawInput.config === undefined) throw new Error('run requires "config"')
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const loaded = loadCampaignConfig(rawInput.config)
+    const result = runCampaign(loaded, {
+      archiveDir: resolve(rawInput.archive),
+      resume: Boolean(rawInput.resume),
+      tools: activeTools
+    })
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'run',
+      ...result
+    }
+  }
+
+  if (action === 'status') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const { dir, state } = loadArchive(rawInput.archive)
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'status',
+      archive: dir,
+      campaign: state.campaign,
+      configHash: state.configHash,
+      status: state.status,
+      stopReason: state.stopReason,
+      round: state.round,
+      bestCandidateId: state.bestCandidateId,
+      frontierIds: state.frontierIds,
+      budgetUsed: state.budgetUsed,
+      candidateCount: state.candidates.length,
+      candidates: state.candidates
+    }
+  }
+
+  if (action === 'report') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const { dir, state } = loadArchive(rawInput.archive)
+    const markdown = renderArchiveSummaryMd(state)
+    const outPath = rawInput.out ? resolve(rawInput.out) : join(dir, 'summary.md')
+    writeTextAtomic(outPath, markdown)
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'report',
+      archive: dir,
+      out: outPath,
+      campaign: state.campaign,
+      bestCandidateId: state.bestCandidateId,
+      frontierIds: state.frontierIds
+    }
+  }
+
+  throw new Error(`Unsupported action: ${String(action)}`)
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const req = parseArgs(process.argv.slice(2))
+    if (req.action === 'help') {
+      console.log(HELP)
+      process.exit(0)
+    }
+    if (req.action === 'version') {
+      console.log(pkg.version)
+      process.exit(0)
+    }
+    const out = invoke(req)
+    console.log(JSON.stringify(out, null, 2))
+    process.exit(0)
+  } catch (err) {
+    console.log(JSON.stringify({
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      error: { message: err.message }
+    }))
+    process.exit(1)
+  }
+}

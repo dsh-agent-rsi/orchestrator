@@ -1,0 +1,61 @@
+# Orchestrator CLI · JSON v1
+
+[简体中文](PROTOCOL.zh-CN.md) · [README](README.md)
+
+Pass one UTF-8 JSON object to `dsh-orchestrator --json` (or `dsh-rsi-orchestrator --json`) on stdin, or use subcommand flags. All successful responses contain `schemaVersion: 1`, `producer: "dsh-agent-rsi/orchestrator"`, and `action`. Failures exit `1` and print `{"schemaVersion":1,"producer":"dsh-agent-rsi/orchestrator","error":{"message":"..."}}`.
+
+## Actions
+
+| action | Flags / Required fields | Description |
+| --- | --- | --- |
+| `validate` | `--config <FILE>` / `config` | Validates campaign config and returns deterministic `configHash` |
+| `discover` | `--id <ID>` or `--record <FILE>` (optional `--store <DIR>`, `--replay-timeout-ms N`) | Runs `dsh-replay inspect --tree`, joins `subagentCheckpoints`, emits replayable targets and warnings |
+| `run` | `--config <FILE> --archive <DIR>` (optional `--resume`, `--replay-timeout-ms N`, `--eval-timeout-ms N`) | Runs static candidates + iterative proposer loop, persists archive and Reader reports (variant fields inherit from `parentId`/`seedVariant`; Reader failures set `reportError` without discarding admission verdicts) |
+| `status` | `--archive <DIR>` | Reads `state.json` and returns campaign progress, frontier, and candidates |
+| `report` | `--archive <DIR>` (optional `--out <FILE>`) | Renders `summary.md` from archive state |
+
+## Campaign Config Schema (`version: 1`)
+
+Unknown keys are rejected.
+
+- `version`: `1` (required)
+- `campaign`: ID string matching `/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/` (required)
+- `tasks`: non-empty array of `{ id, sessionId, at | turn, spec, store?, maxSteps?, maxTreeSteps?, account?, targetMode?: "root" | "subagent" }`
+- `repeats`: integer `1..20` (default `1`)
+- `seedVariant`: optional replay variant object (`inject | prompt | system | patch | provider | model | reasoningEffort | maxSteps | maxTreeSteps | account`)
+- `candidates`: optional static batch `[{ name, hypothesis?, parentId?, variant }]`
+- `proposer`: optional `{ command, timeoutMs?, env?, config?, maxProposalsPerRound? }`
+- `selectionPolicy`: `"best" | "pareto" | "latest_admitted" | "explore_ucb"` (default `"pareto"`)
+- `baselineMode`: `"seed" | "parent"` (default `"seed"`)
+- `admission`: `{ mode?: "pass" | "improve_or_maintain" | "pareto_non_dominated", requireAggregatePass?: boolean, minPassRate?, maxTreeSteps?, maxTreeOutputTokens? }`
+- `aggregateConfig`: optional file path or inline `dsh-eval aggregate` config object
+- `reports`: `{ enabled?: boolean, formats?: ("html" | "md")[] }` (default `{ enabled: true, formats: ["html", "md"] }`)
+- `budget`: `{ maxRounds?, maxCandidates?, maxReplayCalls?, maxConsecutiveErrors? }`
+
+## External Proposer Contract
+
+- **Stdin**: `{ schemaVersion: 1, producer, campaign, round, maxProposals, config, parent, frontierIds, bestCandidateId, tasks, history }`
+- **Stdout**: `{ proposals: [{ name, hypothesis?, variant }], stop?: boolean, reason?: string }`
+- Candidate names cannot be `"baseline"`. `prompt` and `inject` are mutually exclusive.
+
+## Archive Layout
+
+```text
+<archive>/
+  state.json
+  events.jsonl
+  summary.md
+  candidates/<id>/
+    candidate.json
+    eval-aggregate.json
+    tasks/<taskId>/
+      replay-compare.json
+      eval-compare.json
+      worktrees/
+    reports/
+      aggregate.html
+      aggregate.md
+  rounds/<round>/
+    proposer-input.json
+    proposer-output.json
+```

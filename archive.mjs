@@ -1,0 +1,296 @@
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+
+function ensureDir(dir) {
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+export function writeTextAtomic(filePath, content) {
+  ensureDir(dirname(filePath))
+  const tmp = `${filePath}.${randomUUID()}.tmp`
+  writeFileSync(tmp, content, 'utf8')
+  renameSync(tmp, filePath)
+}
+
+export function writeJsonAtomic(filePath, value) {
+  writeTextAtomic(filePath, JSON.stringify(value, null, 2) + '\n')
+}
+
+export function readJson(filePath) {
+  return JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''))
+}
+
+export function appendArchiveEvent(archiveDir, event) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), ...event }) + '\n'
+  ensureDir(archiveDir)
+  appendFileSync(join(archiveDir, 'events.jsonl'), line, 'utf8')
+}
+
+export function saveArchiveState(archiveDir, state) {
+  state.updatedAt = new Date().toISOString()
+  writeJsonAtomic(join(archiveDir, 'state.json'), state)
+}
+
+export function loadArchive(archiveDir) {
+  const dir = resolve(archiveDir)
+  const statePath = join(dir, 'state.json')
+  if (!existsSync(statePath)) throw new Error(`Archive state not found: ${statePath}`)
+  return { dir, state: readJson(statePath) }
+}
+
+export function createArchive(archiveDir, { campaign, configHash, seedVariant, resume = false }) {
+  const dir = resolve(archiveDir)
+  const statePath = join(dir, 'state.json')
+  if (resume && existsSync(statePath)) {
+    const state = readJson(statePath)
+    if (state.configHash !== configHash) {
+      throw new Error(`Archive configHash mismatch on resume: expected ${state.configHash}, got ${configHash}`)
+    }
+    return { dir, state, resumed: true }
+  }
+  if (!resume && existsSync(statePath)) {
+    throw new Error(`Archive already exists at ${dir}. Pass --resume or choose a fresh directory.`)
+  }
+  ensureDir(dir)
+  ensureDir(join(dir, 'candidates'))
+  ensureDir(join(dir, 'rounds'))
+  const now = new Date().toISOString()
+  const state = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/orchestrator',
+    campaign,
+    configHash,
+    status: 'running',
+    stopReason: null,
+    round: 0,
+    startedAt: now,
+    updatedAt: now,
+    finishedAt: null,
+    budgetUsed: {
+      rounds: 0,
+      candidates: 0,
+      replayCalls: 0,
+      consecutiveErrors: 0
+    },
+    bestCandidateId: 'seed',
+    frontierIds: ['seed'],
+    candidates: [
+      {
+        id: 'seed',
+        name: 'seed',
+        parentId: null,
+        round: 0,
+        hypothesis: 'Baseline seed configuration.',
+        variant: seedVariant ?? {},
+        status: 'seed',
+        reason: 'initial seed',
+        metrics: null,
+        baselineId: null,
+        reports: {},
+        createdAt: now
+      }
+    ]
+  }
+  saveArchiveState(dir, state)
+  appendArchiveEvent(dir, { event: 'campaign_started', campaign, configHash })
+  return { dir, state, resumed: false }
+}
+
+function finiteOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function treeMetric(res, treeKey, rootKey) {
+  const s = res[treeKey]
+  if (s === undefined) return finiteOrNull(res[rootKey]?.mean)
+  if ((s?.missing ?? 0) > 0) return null
+  return finiteOrNull(s?.mean)
+}
+
+export function extractCandidateMetrics(aggregateResult, groupName) {
+  const group = aggregateResult?.groups?.[groupName]
+  if (!group || typeof group !== 'object') return null
+  const b = group.binary ?? {}
+  const res = group.resources ?? {}
+  return {
+    taskCount: finiteOrNull(group.taskCount),
+    repeatCount: finiteOrNull(group.repeatCount),
+    passRate: finiteOrNull(b.passRate),
+    strictPassRate: finiteOrNull(b.strictPassRate),
+    flaky: typeof b.flaky === 'boolean' ? b.flaky : null,
+    wilson95Low: finiteOrNull(b.wilson95?.low),
+    wilson95High: finiteOrNull(b.wilson95?.high),
+    score: finiteOrNull(group.scores?.['verdict.score']?.mean),
+    steps: finiteOrNull(res['steps']?.mean),
+    outputTokens: finiteOrNull(res['usage.outputTokens']?.mean),
+    treeSteps: treeMetric(res, 'tree.steps', 'steps'),
+    treeOutputTokens: treeMetric(res, 'tree.usage.outputTokens', 'usage.outputTokens'),
+    subagentCount: finiteOrNull(res['subagents.count']?.mean)
+  }
+}
+
+const PARETO_DIMS = [
+  { key: 'passRate', dir: 1 },
+  { key: 'score', dir: 1 },
+  { key: 'treeSteps', dir: -1 },
+  { key: 'treeOutputTokens', dir: -1 }
+]
+
+export function compareParetoPair(a, b) {
+  const am = a?.metrics
+  const bm = b?.metrics
+  if (!am || !bm) return 'incomparable'
+  let aBetter = false
+  let bBetter = false
+  let hasUnknown = false
+  for (const dim of PARETO_DIMS) {
+    const av = finiteOrNull(am[dim.key])
+    const bv = finiteOrNull(bm[dim.key])
+    if (av === null || bv === null) {
+      hasUnknown = true
+      continue
+    }
+    const diff = (av - bv) * dim.dir
+    if (diff > 0) aBetter = true
+    else if (diff < 0) bBetter = true
+  }
+  if (aBetter && bBetter) return 'tradeoff'
+  if (hasUnknown) return 'incomparable'
+  if (aBetter && !bBetter) return 'dominates'
+  if (bBetter && !aBetter) return 'dominated'
+  return 'equal'
+}
+
+export function computeParetoFrontier(candidates) {
+  const eligible = candidates.filter(c => c.status === 'seed' || c.status === 'admitted')
+  if (eligible.length === 0) return []
+  const withMetrics = eligible.filter(c => c.metrics !== null)
+  if (withMetrics.length === 0) return eligible.filter(c => c.status === 'seed').map(c => c.id)
+  const frontier = []
+  for (const cand of withMetrics) {
+    const dominated = withMetrics.some(other => other.id !== cand.id && compareParetoPair(other, cand) === 'dominates')
+    if (!dominated) frontier.push(cand.id)
+  }
+  return frontier
+}
+
+function rankScore(cand) {
+  const m = cand.metrics
+  if (!m) return [-1, -Infinity, -Infinity, -Infinity]
+  return [
+    finiteOrNull(m.passRate) ?? -1,
+    finiteOrNull(m.score) ?? -Infinity,
+    m.treeSteps !== null ? -m.treeSteps : -Infinity,
+    m.treeOutputTokens !== null ? -m.treeOutputTokens : -Infinity
+  ]
+}
+
+function compareByRankDesc(a, b) {
+  const ra = rankScore(a)
+  const rb = rankScore(b)
+  for (let i = 0; i < ra.length; i++) {
+    if (ra[i] !== rb[i]) return rb[i] - ra[i]
+  }
+  return a.id.localeCompare(b.id)
+}
+
+export function selectBestCandidate(candidates) {
+  const eligible = candidates.filter(c => (c.status === 'seed' || c.status === 'admitted'))
+  if (eligible.length === 0) return null
+  const withMetrics = eligible.filter(c => c.metrics !== null)
+  const pool = withMetrics.length > 0 ? withMetrics : eligible
+  return [...pool].sort(compareByRankDesc)[0]
+}
+
+export function selectParent(candidates, policy, { round = 0 } = {}) {
+  const eligible = candidates.filter(c => c.status === 'seed' || c.status === 'admitted')
+  if (eligible.length === 0) throw new Error('No eligible parent candidates available')
+  if (eligible.length === 1) return eligible[0]
+
+  if (policy === 'best') {
+    return selectBestCandidate(eligible)
+  }
+  if (policy === 'latest_admitted') {
+    const admitted = eligible.filter(c => c.status === 'admitted')
+    return admitted.length > 0 ? admitted.at(-1) : eligible[0]
+  }
+  if (policy === 'pareto') {
+    const frontierIds = new Set(computeParetoFrontier(eligible))
+    const frontier = eligible.filter(c => frontierIds.has(c.id)).sort((a, b) => a.id.localeCompare(b.id))
+    const pool = frontier.length > 0 ? frontier : eligible
+    return pool[round % pool.length]
+  }
+  if (policy === 'explore_ucb') {
+    const childCounts = new Map(eligible.map(c => [c.id, 0]))
+    for (const c of candidates) {
+      if (c.parentId && childCounts.has(c.parentId)) childCounts.set(c.parentId, childCounts.get(c.parentId) + 1)
+    }
+    const totalVisits = Math.max(1, [...childCounts.values()].reduce((s, n) => s + n, 0))
+    const scored = eligible.map(c => {
+      const visits = childCounts.get(c.id) ?? 0
+      const exploit = finiteOrNull(c.metrics?.passRate) ?? finiteOrNull(c.metrics?.score) ?? 0.5
+      const explore = Math.sqrt(2 * Math.log(totalVisits + 1) / (visits + 1))
+      return { cand: c, ucb: exploit + explore }
+    })
+    scored.sort((a, b) => b.ucb - a.ucb || a.cand.id.localeCompare(b.cand.id))
+    return scored[0].cand
+  }
+  throw new Error(`Unsupported selectionPolicy: ${String(policy)}`)
+}
+
+export function candidateDir(archiveDir, candidateId) {
+  return join(archiveDir, 'candidates', candidateId)
+}
+
+export function taskDir(archiveDir, candidateId, taskId) {
+  return join(candidateDir(archiveDir, candidateId), 'tasks', taskId)
+}
+
+function fmtCell(value) {
+  if (value === null || value === undefined) return 'N/A'
+  if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(3).replace(/\.?0+$/, '')
+  return String(value).replaceAll('|', '\\|').replaceAll('\n', ' ')
+}
+
+function fmtRate(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : 'N/A'
+}
+
+export function renderArchiveSummaryMd(state) {
+  const frontierSet = new Set(state.frontierIds ?? [])
+  const lines = [
+    `# RSI Campaign: ${state.campaign}`,
+    '',
+    '| Field | Value |',
+    '| --- | --- |',
+    `| status | ${fmtCell(state.status)} |`,
+    `| stopReason | ${fmtCell(state.stopReason ?? '—')} |`,
+    `| configHash | \`${fmtCell(state.configHash)}\` |`,
+    `| bestCandidateId | ${fmtCell(state.bestCandidateId ?? '—')} |`,
+    `| frontier | ${fmtCell((state.frontierIds ?? []).join(', ') || '—')} |`,
+    `| budgetUsed | rounds=${state.budgetUsed?.rounds ?? 0}, candidates=${state.budgetUsed?.candidates ?? 0}, replayCalls=${state.budgetUsed?.replayCalls ?? 0} |`,
+    '',
+    '## Leaderboard',
+    '',
+    '| Candidate | Parent | Round | Status | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+  ]
+  for (const c of state.candidates) {
+    const m = c.metrics
+    lines.push(
+      `| ${fmtCell(c.id)} | ${fmtCell(c.parentId ?? '—')} | ${fmtCell(c.round)} | ${fmtCell(c.status)} | ${frontierSet.has(c.id) ? 'yes' : 'no'} | ${fmtRate(m?.passRate)} | ${fmtCell(m?.score)} | ${fmtCell(m?.treeSteps)} | ${fmtCell(m?.treeOutputTokens)} | ${fmtCell(m?.subagentCount)} | ${fmtCell(c.reason ?? '—')} |`
+    )
+  }
+  const withReports = state.candidates.filter(c => c.reports && Object.keys(c.reports).length > 0)
+  if (withReports.length > 0) {
+    lines.push('', '## Reports', '')
+    for (const c of withReports) {
+      const links = Object.entries(c.reports).map(([k, p]) => `[${k}](${p})`).join(' · ')
+      lines.push(`- **${c.id}**: ${links}`)
+    }
+  }
+  lines.push('')
+  return lines.join('\n')
+}
