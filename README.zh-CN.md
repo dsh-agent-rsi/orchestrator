@@ -79,7 +79,7 @@ budget:
 
 ```bash
 dsh-orchestrator validate --config campaign.yaml
-dsh-orchestrator discover --record recorded.json
+dsh-orchestrator discover --record recorded.json --strategy auto
 dsh-orchestrator run --config campaign.yaml --archive ./archive
 dsh-orchestrator run --config campaign.yaml --archive ./archive --resume
 dsh-orchestrator status --archive ./archive
@@ -91,7 +91,7 @@ dsh-orchestrator report --archive ./archive
 | 动作 | 用途 |
 | --- | --- |
 | `validate` | 校验 `campaign.yaml`/JSON 并返回确定性 SHA-256 `configHash`（排除 `budget`，方便 `--resume` 时扩充预算）。 |
-| `discover` | 结合 `dsh-replay inspect --tree` 与 `record` 产出的 `subagentCheckpoints`，识别可做隔离重放的子代理 `step/start (step 1)` 节点，并标注 `accountingComplete` 与 `concurrentWriters` 风险。 |
+| `discover` | 支持 `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end`（默认 `auto`：`before_delegation` → `task_start` → `last_end`，返回 `root.selectedStrategy` 与 `root.candidates`）；并结合 `dsh-replay inspect --tree` 与 `subagentCheckpoints` 识别子代理隔离重放目标、标注 `accountingComplete` 与 `concurrentWriters` 风险。 |
 | `run` | 执行静态候选批次（`candidates[]`）与外部 `proposer` 多轮迭代搜索，内置原子写归档、Reader 报告生成与 `--resume` 断点续跑。 |
 | `status` | 读取 `state.json`，返回活动进度、Pareto 前沿 ID 与候选摘要。 |
 | `report` | 从归档状态渲染 `summary.md`（支持 `--out <FILE>` 指定输出路径）。 |

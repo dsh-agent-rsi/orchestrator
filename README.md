@@ -79,7 +79,7 @@ Validate the campaign, discover replayable multi-agent nodes, run (or resume) th
 
 ```bash
 dsh-orchestrator validate --config campaign.yaml
-dsh-orchestrator discover --record recorded.json
+dsh-orchestrator discover --record recorded.json --strategy auto
 dsh-orchestrator run --config campaign.yaml --archive ./archive
 dsh-orchestrator run --config campaign.yaml --archive ./archive --resume
 dsh-orchestrator status --archive ./archive
@@ -91,7 +91,7 @@ dsh-orchestrator report --archive ./archive
 | Action | Purpose |
 | --- | --- |
 | `validate` | Validate `campaign.yaml`/JSON and emit a deterministic SHA-256 `configHash` (excluding `budget`, so caps can be raised on `--resume`). |
-| `discover` | Join `dsh-replay inspect --tree` with `record` `subagentCheckpoints` to surface isolated subagent `step/start (step 1)` targets plus `accountingComplete` and `concurrentWriters` warnings. |
+| `discover` | Recommend a root checkpoint via `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end` (default `auto`: `before_delegation` → `task_start` → `last_end`, returning `root.selectedStrategy` & `root.candidates`), and join `dsh-replay inspect --tree` with `subagentCheckpoints` to surface isolated subagent targets plus `accountingComplete` and `concurrentWriters` warnings. |
 | `run` | Execute static `candidates[]` batches and optional iterative external `proposer` loops with atomic archive writes, Reader report generation, and `--resume` support. |
 | `status` | Read `state.json` and return campaign progress, Pareto frontier IDs, and candidate summaries. |
 | `report` | Render `summary.md` from archive state (optionally writing to `--out <FILE>`). |
