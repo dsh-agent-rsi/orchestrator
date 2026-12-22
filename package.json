@@ -16,6 +16,7 @@
     "archive.mjs",
     "discover.mjs",
     "loop.mjs",
+    "assets/",
     "LICENSE",
     "CHANGELOG.md",
     "README.md",
