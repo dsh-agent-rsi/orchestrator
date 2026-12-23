@@ -9,6 +9,7 @@ import {
   CANDIDATE_STAGES,
   PREFLIGHT_FORMATS,
   PREFLIGHT_WHEN,
+  STOP_REASONS,
   admitCandidate,
   compareParetoPair,
   computeParetoFrontier,
@@ -16,11 +17,14 @@ import {
   discoverTargets,
   extractCandidateMetrics,
   loadCampaignConfig,
+  loadHoldoutConfig,
   maxReplayCallsPerCandidate,
   runCampaign,
   runPreflightCheck,
   runProposer,
-  selectParent
+  selectBestCandidate,
+  selectParent,
+  verifyHoldout
 } from './index.mjs'
 import { isShellExecErrorStatus, resolveWin32Command } from './tools.mjs'
 
@@ -1372,7 +1376,7 @@ test('preflight and canary config validation preserves configHash when omitted a
   const { invoke } = await import('./cli.mjs')
   const dir = makeTempDir('dsh-orch-tier-cfg-')
   try {
-    assert.deepEqual(CANDIDATE_STAGES, ['preflight', 'canary', 'full'])
+    assert.deepEqual(CANDIDATE_STAGES, ['mutation', 'preflight', 'canary', 'full', 'validation'])
     assert.deepEqual(PREFLIGHT_WHEN, ['always', 'has_patch'])
     assert.deepEqual(PREFLIGHT_FORMATS, ['exit_code', 'json'])
 
@@ -1966,3 +1970,849 @@ test('L1 canary fast-fails on rejection, promotes inconclusive, reuses L1 tasks/
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.3.0 config validation preserves configHash when omitted, excludes holdout, validates disjoint IDs and budget formula (hermetic)', async () => {
+  const { invoke } = await import('./cli.mjs')
+  const dir = makeTempDir('dsh-orch-v030-cfg-')
+  try {
+    assert.ok(STOP_REASONS.includes('eval_tampered'))
+    const specPath = join(dir, 'eval.yaml')
+    const holdoutPath = join(dir, 'holdout.yaml')
+    writeFileSync(holdoutPath, [
+      'version: 1',
+      'tasks:',
+      '  - id: h1',
+      '    sessionId: hold-sess-1',
+      '    at: 0',
+      '    spec: ./eval.yaml',
+      'repeats: 2',
+      'admission:',
+      '  mode: improve_or_maintain',
+      '  maxRegressions: 0'
+    ].join('\n'))
+
+    const baseCfg = {
+      version: 1,
+      campaign: 'v030-cfg',
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 0, spec: specPath },
+        { id: 't2', sessionId: 's2', at: 0, spec: specPath }
+      ],
+      repeats: 2,
+      candidates: [{ name: 'c1', variant: { system: 'hello' } }]
+    }
+
+    const baseLoaded = loadCampaignConfig(baseCfg)
+    const nullExtras = loadCampaignConfig({
+      ...baseCfg,
+      mutation: null,
+      validation: null,
+      holdout: null
+    })
+    assert.equal(baseLoaded.configHash, nullExtras.configHash)
+    assert.equal('mutation' in baseLoaded.config, false)
+    assert.equal('validation' in baseLoaded.config, false)
+    assert.equal('holdout' in baseLoaded.config, false)
+
+    // Holdout (both inline and external file path) is excluded from configHash like budget
+    const withHoldoutInline = loadCampaignConfig({
+      ...baseCfg,
+      holdout: {
+        tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: specPath }],
+        repeats: 1
+      },
+      budget: { maxReplayCalls: 99 }
+    })
+    assert.equal(withHoldoutInline.configHash, baseLoaded.configHash)
+
+    const campaignPath = join(dir, 'campaign.yaml')
+    writeFileSync(campaignPath, [
+      'version: 1',
+      'campaign: v030-cfg',
+      'tasks:',
+      '  - id: t1',
+      '    sessionId: s1',
+      '    at: 0',
+      '    spec: ./eval.yaml',
+      '  - id: t2',
+      '    sessionId: s2',
+      '    at: 0',
+      '    spec: ./eval.yaml',
+      'repeats: 2',
+      'holdout: ./holdout.yaml',
+      'candidates:',
+      '  - name: c1',
+      '    variant:',
+      '      system: hello'
+    ].join('\n'))
+    const withHoldoutFile = loadCampaignConfig(campaignPath)
+    assert.equal(withHoldoutFile.configHash, baseLoaded.configHash)
+    // Idempotency: config.holdout must only contain HOLDOUT_KEYS (no stray configPath)
+    const reloadedHoldout = loadHoldoutConfig(withHoldoutFile.config.holdout)
+    assert.equal(reloadedHoldout.tasks[0].id, 'h1')
+    assert.equal(reloadedHoldout.tasks[0].spec, specPath)
+    assert.equal('configPath' in withHoldoutFile.config.holdout, false)
+
+    // validate CLI omits v0.3.0 optional keys when unset and includes them when set
+    const plainVal = invoke({ action: 'validate', config: baseCfg })
+    assert.equal('hasMutationBudget' in plainVal, false)
+    assert.equal('validation' in plainVal, false)
+    assert.equal('holdout' in plainVal, false)
+
+    const fullCfg = {
+      ...baseCfg,
+      mutation: { allowFields: ['system', 'patch'], maxChangedLines: 20 },
+      canary: { tasks: ['t1'], repeats: 1 },
+      validation: {
+        tasks: [{ id: 'v1', sessionId: 'vs1', at: 0, spec: specPath }],
+        repeats: 1,
+        baselineMode: 'seed'
+      },
+      holdout: {
+        tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: specPath }],
+        repeats: 2
+      }
+    }
+    const fullLoaded = loadCampaignConfig(fullCfg)
+    // full(2) + canaryExtra(1) + validation(1) = 4
+    assert.equal(maxReplayCallsPerCandidate(fullLoaded.config), 4)
+    const fullVal = invoke({ action: 'validate', config: fullCfg })
+    assert.equal(fullVal.hasMutationBudget, true)
+    assert.deepEqual(fullVal.validation, { taskCount: 1, repeats: 1, baselineMode: 'seed' })
+    assert.deepEqual(fullVal.holdout, { taskCount: 1, repeats: 2 })
+
+    // allowFields and frozenFields are mutually exclusive
+    assert.throws(
+      () => loadCampaignConfig({ ...baseCfg, mutation: { allowFields: ['system'], frozenFields: ['model'] } }),
+      /cannot specify both allowFields and frozenFields/
+    )
+    // validation task ID overlap rejected
+    assert.throws(
+      () => loadCampaignConfig({
+        ...baseCfg,
+        validation: { tasks: [{ id: 't1', sessionId: 'vs1', at: 0, spec: specPath }] }
+      }),
+      /overlaps with campaign tasks/
+    )
+    // holdout task ID overlap with campaign or validation rejected
+    assert.throws(
+      () => loadCampaignConfig({
+        ...baseCfg,
+        holdout: { tasks: [{ id: 't2', sessionId: 'hs2', at: 0, spec: specPath }] }
+      }),
+      /overlaps with campaign\/validation tasks/
+    )
+    assert.throws(
+      () => loadCampaignConfig({
+        ...baseCfg,
+        validation: { tasks: [{ id: 'v1', sessionId: 'vs1', at: 0, spec: specPath }] },
+        holdout: { tasks: [{ id: 'v1', sessionId: 'hs2', at: 0, spec: specPath }] }
+      }),
+      /overlaps with campaign\/validation tasks/
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('admitCandidate enforces v0.3.0 integrity, regression, zero-pass, and seed-drift gates (hermetic)', () => {
+  const base = { passRate: 0.667, strictPassRate: 0.667, treeSteps: 10, treeOutputTokens: 100 }
+
+  // Counterexample 1: fix 1, break 1 (flat overall pass rate, 50% regression rate)
+  const ce1Cand = {
+    passRate: 0.667,
+    strictPassRate: 0.667,
+    errorCount: 0,
+    inconclusiveRate: 0,
+    completePairs: true,
+    regressedCount: 1,
+    regressionRate: 0.5,
+    strictRegressionRate: 0.5,
+    treeSteps: 10,
+    treeOutputTokens: 100
+  }
+  const ce1Cmp = {
+    verdict: { status: 'pass' },
+    regression: {
+      pairedTasks: 3,
+      excludedTasks: 0,
+      unpairedBaselineTasks: 0,
+      unpairedTreatmentTasks: 0,
+      completePairs: true,
+      regressedCount: 1,
+      regressionRate: 0.5,
+      strictRegressionRate: 0.5
+    }
+  }
+  assert.equal(admitCandidate(ce1Cand, base, ce1Cmp, { mode: 'improve_or_maintain' }).status, 'admitted')
+  assert.equal(admitCandidate(ce1Cand, base, ce1Cmp, { mode: 'improve_or_maintain', maxRegressions: 0 }).status, 'rejected')
+  assert.equal(admitCandidate(ce1Cand, base, ce1Cmp, { mode: 'improve_or_maintain', maxRegressionRate: 0 }).status, 'rejected')
+  assert.equal(admitCandidate(ce1Cand, base, ce1Cmp, { mode: 'improve_or_maintain', maxStrictRegressionRate: 0.2 }).status, 'rejected')
+
+  // Counterexample 2: passRate=1.0 masked an error run -> default maxEvalErrors=0 returns retryable error
+  const ce2Cand = {
+    passRate: 1,
+    strictPassRate: 0.5,
+    errorCount: 1,
+    inconclusiveRate: 0.5,
+    completePairs: false,
+    treeSteps: 10,
+    treeOutputTokens: 100
+  }
+  assert.equal(admitCandidate(ce2Cand, { passRate: 1, strictPassRate: 1 }, { verdict: { status: 'pass' } }, { mode: 'pass', requireAggregatePass: true }).status, 'error')
+  assert.equal(admitCandidate(ce2Cand, { passRate: 1, strictPassRate: 1 }, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain', maxEvalErrors: 1, minStrictPassRate: 0.8 }).status, 'rejected')
+  assert.equal(admitCandidate(ce2Cand, { passRate: 1, strictPassRate: 0.5 }, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain', maxEvalErrors: 1, maxInconclusiveRate: 0.2 }).status, 'rejected')
+  assert.equal(
+    admitCandidate(ce2Cand, { passRate: 1, strictPassRate: 0.5 }, { verdict: { status: 'pass' }, regression: { completePairs: false, unpairedTreatmentTasks: 1, excludedTasks: 0 } }, { mode: 'improve_or_maintain', maxEvalErrors: 1, requireCompletePairs: true }).status,
+    'rejected'
+  )
+  assert.equal(
+    admitCandidate(ce2Cand, { passRate: 1, strictPassRate: 0.5 }, { verdict: { status: 'pass' }, regression: { completePairs: false, unpairedTreatmentTasks: 0, unpairedBaselineTasks: 0, excludedTasks: 1 } }, { mode: 'improve_or_maintain', maxEvalErrors: 1, requireCompletePairs: true }).status,
+    'inconclusive'
+  )
+
+  // Counterexample 3: 0% vs 0% fake admission rejected unless allowZeroPass: true
+  const zeroCand = { passRate: 0, strictPassRate: 0, errorCount: 0, treeSteps: 10, treeOutputTokens: 100 }
+  assert.equal(admitCandidate(zeroCand, { passRate: 0, strictPassRate: 0 }, { verdict: { status: 'inconclusive' } }, { mode: 'improve_or_maintain' }).status, 'rejected')
+  assert.equal(admitCandidate(zeroCand, { passRate: 0, strictPassRate: 0 }, { verdict: { status: 'inconclusive' } }, { mode: 'improve_or_maintain', allowZeroPass: true }).status, 'admitted')
+
+  // Seed drift guards
+  const seed = { passRate: 0.9, strictPassRate: 0.9, treeSteps: 10, treeOutputTokens: 100 }
+  const drifted = { passRate: 0.8, strictPassRate: 0.8, errorCount: 0, treeSteps: 15, treeOutputTokens: 150 }
+  assert.equal(admitCandidate(drifted, { passRate: 0.8, strictPassRate: 0.8 }, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain', maxSeedPassRateDrop: 0.05 }, { seedMetrics: seed }).status, 'rejected')
+  assert.equal(admitCandidate({ ...drifted, passRate: 0.9, strictPassRate: 0.9 }, seed, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain', maxSeedTreeStepsRatio: 1.2 }, { seedMetrics: seed }).status, 'rejected')
+  assert.equal(admitCandidate({ ...drifted, passRate: 0.9, strictPassRate: 0.9, treeSteps: 10 }, seed, { verdict: { status: 'pass' } }, { mode: 'improve_or_maintain', maxSeedTreeOutputTokensRatio: 1.2 }, { seedMetrics: seed }).status, 'rejected')
+})
+
+test('immutable harness snapshots copy transitive patch deps, catch hidden plugin rewrites, isolate inherited siblings, and tie-break by complexity (hermetic)', () => {
+  const dir = makeTempDir('dsh-orch-snap-')
+  try {
+    const pluginsDir = join(dir, 'plugins')
+    mkdirSync(pluginsDir, { recursive: true })
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, 'version: 1\ntask:\n  id: t1\nevaluators: []\n')
+
+    const helperPath = join(pluginsDir, 'helper.mjs')
+    const pluginPath = join(pluginsDir, 'ctx.mjs')
+    const patchPath = join(dir, 'patch.yml')
+    const origHelper = 'export const LIMIT = 10\n'
+    const origPlugin = "import { LIMIT } from './helper.mjs'\nexport function run() { return LIMIT }\n"
+    writeFileSync(helperPath, origHelper)
+    writeFileSync(pluginPath, origPlugin)
+    writeFileSync(patchPath, '- insert:\n    - id: ctx\n      name: ./plugins/ctx.mjs\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'snap-campaign',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      seedVariant: { patch: patchPath, system: 'base system' },
+      mutation: {
+        allowFields: ['system', 'patch'],
+        maxChangedFiles: 1,
+        maxChangedLines: 2
+      },
+      candidates: [
+        { name: 'small-ok', variant: { system: 'base system v2' } }
+      ],
+      proposer: { command: [process.execPath, '-e', 'console.log("{}")'] },
+      reports: { enabled: false },
+      budget: { maxRounds: 1, maxCandidates: 5, maxReplayCalls: 10 }
+    })
+
+    const replayCalls = []
+    let roundSeen = 0
+    const tools = {
+      runReplayJson(req) {
+        replayCalls.push(req)
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        return makeFakeAggregate(req.result.group ?? 'small-ok', { passRate: 1, basePassRate: 0.5 })
+      },
+      runReader() {},
+      runProposer() {
+        roundSeen += 1
+        if (roundSeen === 1) {
+          // Rewrite the plugin behind an UNCHANGED patch.yml!
+          writeFileSync(pluginPath, [
+            "import { LIMIT } from './helper.mjs'",
+            'export function run() {',
+            '  const a = 1',
+            '  const b = 2',
+            '  const c = 3',
+            '  return LIMIT + a + b + c',
+            '}',
+            ''
+          ].join('\n'))
+          return {
+            proposals: [
+              // Must fail mutation budget even though patch.yml itself has 0 diff
+              { name: 'sneaky-plugin', variant: { patch: patchPath } },
+              // Omits patch in delta -> must inherit seed's ORIGINAL frozen ctx.mjs
+              { name: 'clean-sibling', variant: { system: 'base system v3' } }
+            ]
+          }
+        }
+        return { proposals: [], stop: true }
+      }
+    }
+
+    const archiveDir = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir, tools })
+    assert.equal(res.status, 'completed')
+
+    // Seed snapshot preserved original plugin + helper untouched
+    const seedSnapManifest = JSON.parse(readFileSync(join(archiveDir, 'candidates', 'seed', 'harness', 'manifest.json'), 'utf8'))
+    assert.equal(seedSnapManifest.files.length, 3)
+    const seedPluginMeta = seedSnapManifest.files.find(f => f.logicalPath.endsWith('plugins/ctx.mjs'))
+    assert.ok(seedPluginMeta)
+    assert.equal(readFileSync(join(archiveDir, 'candidates', 'seed', 'harness', seedPluginMeta.snapshotRelPath), 'utf8'), origPlugin)
+
+    // First replay ran against snapshot path, NOT live patchPath
+    const firstTreatPatch = replayCalls[0].variants[1].patch
+    assert.ok(firstTreatPatch.includes(join('candidates', 'small-ok', 'harness', 'files')))
+    assert.notEqual(firstTreatPatch, patchPath)
+
+    // sneaky-plugin rejected in mutation stage with 0 replay calls
+    const sneaky = res.candidates.find(c => c.id === 'sneaky-plugin')
+    assert.equal(sneaky.status, 'rejected')
+    assert.equal(sneaky.stage, 'mutation')
+    assert.match(sneaky.reason, /changedLines/)
+    assert.equal(replayCalls.some(r => r.variants[1].name === 'sneaky-plugin'), false)
+
+    // clean-sibling inherited seed's original frozen ctx.mjs even after live file was dirtied
+    const siblingManifest = JSON.parse(readFileSync(join(archiveDir, 'candidates', 'clean-sibling', 'harness', 'manifest.json'), 'utf8'))
+    const siblingPluginMeta = siblingManifest.files.find(f => f.logicalPath.endsWith('plugins/ctx.mjs'))
+    assert.equal(readFileSync(join(archiveDir, 'candidates', 'clean-sibling', 'harness', siblingPluginMeta.snapshotRelPath), 'utf8'), origPlugin)
+
+    // Occam tie-breaking: equal quality/cost picks smaller complexity.totalChars
+    const tied = [
+      { id: 'verbose', status: 'admitted', metrics: { passRate: 1, score: 0.9, treeSteps: 5, treeOutputTokens: 100 }, complexity: { totalChars: 500, totalLines: 20 } },
+      { id: 'concise', status: 'admitted', metrics: { passRate: 1, score: 0.9, treeSteps: 5, treeOutputTokens: 100 }, complexity: { totalChars: 120, totalLines: 8 } }
+    ]
+    assert.equal(selectBestCandidate(tied).id, 'concise')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('deep freezeEvalSpecs detects mid-campaign tampering of transitive judge scripts and halts with eval_tampered (hermetic)', () => {
+  const dir = makeTempDir('dsh-orch-freeze-')
+  try {
+    const judgeHelper = join(dir, 'judge-helper.mjs')
+    const judgeScript = join(dir, 'judge.mjs')
+    const overlayFile = join(dir, 'overlay.txt')
+    const specPath = join(dir, 'eval.yaml')
+
+    writeFileSync(judgeHelper, 'export const PASS = true\n')
+    writeFileSync(judgeScript, "import { PASS } from './judge-helper.mjs'\nconsole.log(JSON.stringify({ status: PASS ? 'pass' : 'fail' }))\n")
+    writeFileSync(overlayFile, 'expected=ok\n')
+    writeFileSync(specPath, [
+      'version: 1',
+      'task:',
+      '  id: t1',
+      'evaluators:',
+      '  - id: j1',
+      '    type: command',
+      `    command: ["${process.execPath.replaceAll('\\', '\\\\')}", "./judge.mjs"]`,
+      '    overlay:',
+      '      - from: ./overlay.txt',
+      '        to: overlay.txt'
+    ].join('\n'))
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'freeze-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      mutation: { freezeEvalSpecs: true },
+      proposer: { command: [process.execPath, '-e', 'console.log("{}")'] },
+      reports: { enabled: false },
+      budget: { maxRounds: 2, maxCandidates: 5, maxReplayCalls: 10 }
+    })
+
+    const tools = {
+      runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }),
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('tampered', { passRate: 1, basePassRate: 0.5 }),
+      runReader: () => {},
+      runProposer() {
+        // Tamper transitive helper dependency of the judge script
+        writeFileSync(judgeHelper, 'export const PASS = false // TAMPERED\n')
+        return { proposals: [{ name: 'c-after-tamper', variant: { system: 'x' } }] }
+      }
+    }
+
+    const archiveDir = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir, tools })
+    assert.equal(res.status, 'error')
+    assert.equal(res.stopReason, 'eval_tampered')
+    const events = readFileSync(join(archiveDir, 'events.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line))
+    assert.ok(events.some(e => e.event === 'eval_freeze_violation'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('validation stage sanitizes proposer feedback; Fresh-Seed holdout runs post-search, is idempotent on --resume, and works via verify CLI (hermetic)', async () => {
+  const { invoke } = await import('./cli.mjs')
+  const dir = makeTempDir('dsh-orch-val-hold-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    const holdoutFile = join(dir, 'holdout.yaml')
+    writeFileSync(specPath, 'version: 1\ntask:\n  id: t\nevaluators: []\n')
+    writeFileSync(holdoutFile, [
+      'version: 1',
+      'tasks:',
+      '  - id: holdout-secret-task',
+      '    sessionId: holdout-secret-session-999',
+      '    at: 0',
+      '    spec: ./eval.yaml',
+      'repeats: 1',
+      'admission:',
+      '  mode: improve_or_maintain',
+      '  maxRegressions: 0'
+    ].join('\n'))
+
+    const campaignPath = join(dir, 'campaign.yaml')
+    writeFileSync(campaignPath, [
+      'version: 1',
+      'campaign: val-demo',
+      'tasks:',
+      '  - id: search-t1',
+      '    sessionId: search-s1',
+      '    at: 0',
+      '    spec: ./eval.yaml',
+      'validation:',
+      '  tasks:',
+      '    - id: val-secret-task',
+      '      sessionId: val-secret-session-777',
+      '      at: 0',
+      '      spec: ./eval.yaml',
+      '  repeats: 1',
+      '  baselineMode: seed',
+      '  admission:',
+      '    mode: improve_or_maintain',
+      'holdout: ./holdout.yaml',
+      'candidates:',
+      '  - name: val-reject',
+      '    variant:',
+      '      system: bad-val',
+      '  - name: winner',
+      '    variant:',
+      '      system: good-val',
+      'proposer:',
+      `  command: ["${process.execPath.replaceAll('\\', '\\\\')}", "-e", "console.log('{}')"]`,
+      'reports:',
+      '  enabled: false',
+      'budget:',
+      '  maxRounds: 1',
+      '  maxCandidates: 5',
+      '  maxReplayCalls: 7'
+    ].join('\n'))
+
+    const loaded = loadCampaignConfig(campaignPath)
+    const replayLog = []
+    let proposerInputSeen = null
+    let holdoutPassRate = 0.9
+
+    const tools = {
+      runReplayJson(req) {
+        replayLog.push(req)
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', sessionId: req.result.parent }
+        }
+        const raw = req.result
+        const sessId = raw.sessionId ?? ''
+        const isVal = sessId === 'val-secret-session-777'
+        const isHoldout = sessId === 'holdout-secret-session-999'
+        if (isVal) {
+          const isBad = replayLog.at(-1)?.variants?.[1]?.name === 'val-reject'
+          return makeFakeAggregate(replayLog.at(-1).variants[1].name, {
+            passRate: isBad ? 0.2 : 0.9,
+            basePassRate: 0.5,
+            cmpStatus: isBad ? 'fail' : 'pass'
+          })
+        }
+        if (isHoldout) {
+          const agg = makeFakeAggregate(replayLog.at(-1).variants[1].name, {
+            passRate: holdoutPassRate,
+            basePassRate: 0.5,
+            cmpStatus: holdoutPassRate >= 0.5 ? 'pass' : 'fail'
+          })
+          agg.comparisons[0].regression = {
+            pairedTasks: 1,
+            excludedTasks: 0,
+            unpairedBaselineTasks: 0,
+            unpairedTreatmentTasks: 0,
+            completePairs: true,
+            regressedCount: holdoutPassRate >= 0.5 ? 0 : 1,
+            regressionRate: holdoutPassRate >= 0.5 ? 0 : 1,
+            strictRegressionRate: holdoutPassRate >= 0.5 ? 0 : 1
+          }
+          return agg
+        }
+        return makeFakeAggregate(replayLog.at(-1).variants[1].name, { passRate: 1, basePassRate: 0.5 })
+      },
+      runReader() {},
+      runProposer(input) {
+        proposerInputSeen = input
+        return { proposals: [], stop: true }
+      }
+    }
+
+    const archiveDir = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir, tools })
+    assert.equal(res.status, 'completed')
+    assert.equal(res.bestCandidateId, 'winner')
+    assert.equal(res.candidates.find(c => c.id === 'val-reject').status, 'rejected')
+    assert.equal(res.candidates.find(c => c.id === 'val-reject').stage, 'validation')
+    assert.equal(res.candidates.find(c => c.id === 'winner').status, 'admitted')
+
+    // Proposer input contains sanitized validation metrics and ZERO secret task/session IDs or holdout info
+    assert.ok(proposerInputSeen)
+    const serialized = JSON.stringify(proposerInputSeen)
+    assert.equal(serialized.includes('val-secret-task'), false)
+    assert.equal(serialized.includes('val-secret-session-777'), false)
+    assert.equal(serialized.includes('holdout-secret-task'), false)
+    assert.equal(serialized.includes('holdout-secret-session-999'), false)
+    assert.equal(serialized.includes('holdout'), false)
+    const valHist = proposerInputSeen.history.find(h => h.id === 'winner').validation
+    assert.equal(valHist.status, 'admitted')
+    assert.equal(valHist.metrics.passRate, 0.9)
+
+    // Holdout ran automatically in Phase 3 against Fresh Seed baseline (5 replay calls exact: 2*2 + 1)
+    assert.equal(res.budgetUsed.replayCalls, 5)
+    assert.equal(res.holdout.candidateId, 'winner')
+    assert.equal(res.holdout.baselineId, 'seed (fresh)')
+    assert.equal(res.holdout.status, 'admitted')
+    assert.ok(readFileSync(join(archiveDir, 'summary.md'), 'utf8').includes('## Holdout Verification'))
+
+    // status CLI exposes holdout summary
+    const statusOut = invoke({ action: 'status', archive: archiveDir })
+    assert.equal(statusOut.holdout.status, 'admitted')
+
+    // --resume is idempotent and does NOT re-run holdout verification for the same non-error winner
+    const callsBeforeResume = replayLog.length
+    const resumed = runCampaign(loaded, { archiveDir, resume: true, tools })
+    assert.equal(replayLog.length, callsBeforeResume)
+    assert.equal(resumed.holdout.status, 'admitted')
+
+    // Standalone verify CLI always executes fresh and writes --out
+    holdoutPassRate = 0.1
+    const verifyOutPath = join(dir, 'verify-out.json')
+    const verifyOut = invoke({
+      action: 'verify',
+      archive: archiveDir,
+      holdout: holdoutFile,
+      out: verifyOutPath
+    }, { tools })
+    assert.equal(verifyOut.action, 'verify')
+    assert.equal(verifyOut.status, 'rejected')
+    assert.equal(replayLog.length, callsBeforeResume + 1)
+    assert.equal(JSON.parse(readFileSync(verifyOutPath, 'utf8')).status, 'rejected')
+    // Holdout failure never alters bestCandidateId or frontierIds
+    const afterStatus = invoke({ action: 'status', archive: archiveDir })
+    assert.equal(afterStatus.bestCandidateId, 'winner')
+    assert.ok(afterStatus.frontierIds.includes('winner'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('integration (no dsh): real eval/cli.mjs regression_gate and reader/bin/cli.mjs Regression column', {
+  skip: !existsSync(resolve(here, '..', 'eval', 'cli.mjs')) || !existsSync(resolve(here, '..', 'reader', 'bin', 'cli.mjs'))
+}, () => {
+  const evalCli = resolve(here, '..', 'eval', 'cli.mjs')
+  const readerCli = resolve(here, '..', 'reader', 'bin', 'cli.mjs')
+  const dir = makeTempDir('dsh-orch-v030-int-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'task: t',
+      'evaluators:',
+      '  - id: marker',
+      '    type: metric',
+      '    field: finalText',
+      '    contains: PASS',
+      '    required: true'
+    ].join('\n') + '\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'v030-real-eval-reader',
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 0, spec: specPath },
+        { id: 't2', sessionId: 's2', at: 0, spec: specPath }
+      ],
+      repeats: 1,
+      admission: { mode: 'improve_or_maintain', requireAggregatePass: true, maxRegressions: 0 },
+      aggregateConfig: { version: 1, regression_gate: { max_rate: 0 } },
+      candidates: [{ name: 'tradeoff', variant: { system: 'swap' } }],
+      reports: { enabled: true, formats: ['html', 'md'] }
+    })
+
+    const runNodeJson = (bin, req) => {
+      const r = spawnSync(process.execPath, [bin, '--json'], {
+        input: JSON.stringify(req),
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024
+      })
+      assert.equal(r.status, 0, `${bin} failed: ${r.stdout}\n${r.stderr}`)
+      return JSON.parse(r.stdout)
+    }
+
+    const tools = {
+      runReplayJson(req) {
+        const isT1 = req.id === 's1'
+        const mkArm = (name, ok) => ({
+          name,
+          group: name,
+          repeat: 1,
+          id: `${req.id}-${name}`,
+          status: 'completed',
+          finalText: ok ? 'PASS' : 'FAIL',
+          steps: 2,
+          modelCalls: 1,
+          toolCalls: 0,
+          toolErrors: 0,
+          durationMs: 10,
+          usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 },
+          tree: { steps: 2, modelCalls: 1, toolCalls: 0, toolErrors: 0, usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 } },
+          subagents: { count: 0, activations: 0, maxDepth: 0, failed: 0, accountingComplete: true, concurrentWriters: false }
+        })
+        const arms = [
+          mkArm('baseline', isT1),
+          mkArm('tradeoff', !isT1)
+        ]
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          at: req.at,
+          boundary: 'step/end',
+          repeats: req.repeats,
+          // t1 regresses (PASS -> FAIL), t2 fixes (FAIL -> PASS)
+          arms,
+          comparison: { baseline: arms[0].name, deltas: [] }
+        }
+      },
+      runEvalJson: req => runNodeJson(evalCli, req),
+      runReader(artifact, { format, title, out }) {
+        const r = spawnSync(process.execPath, [readerCli, '--format', format, '--title', title, '--out', out], {
+          input: JSON.stringify(artifact),
+          encoding: 'utf8',
+          maxBuffer: 32 * 1024 * 1024
+        })
+        assert.equal(r.status, 0, `reader failed: ${r.stderr}`)
+      }
+    }
+
+    const archiveDir = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir, tools })
+    const cand = res.candidates.find(c => c.id === 'tradeoff')
+    assert.equal(cand.status, 'rejected')
+    assert.equal(cand.metrics.regressionRate, 1)
+    assert.equal(cand.metrics.regressedCount, 1)
+
+    const html = readFileSync(join(archiveDir, 'candidates', 'tradeoff', 'reports', 'aggregate.html'), 'utf8')
+    const md = readFileSync(join(archiveDir, 'candidates', 'tradeoff', 'reports', 'aggregate.md'), 'utf8')
+    assert.match(html, /<th>Regression<\/th>/)
+    assert.match(md, /\| Regression \|/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (v0.3.0 review): baseline errorCount, seed.metrics guard, distinct patch pairing, string-form eval freeze, maxSeed* config validation, and holdout error retry', async () => {
+  const { buildEvalFreezeManifest, evaluateMutationBudget, materializeHarnessSnapshot, verifyEvalFreeze } = await import('./harness.mjs')
+  const dir = makeTempDir('dsh-orch-v030-reg-')
+  try {
+    // 1. admitCandidate rejects baseline operational error even when candidate errorCount === 0
+    assert.equal(
+      admitCandidate(
+        { passRate: 0.5, strictPassRate: 0.5, errorCount: 0, treeSteps: 2, treeOutputTokens: 10 },
+        { passRate: 0, strictPassRate: 0, errorCount: 1 },
+        { verdict: { status: 'pass' }, regression: { regressedCount: 0, regressionRate: 0, completePairs: false } },
+        { mode: 'improve_or_maintain', maxEvalErrors: 0, maxRegressions: 0 }
+      ).status,
+      'error'
+    )
+
+    // 2. seed.metrics is NOT poisoned when first L2 run has baseline errorCount > 0
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n')
+    const seedGuardLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'seed-guard',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      candidates: [
+        { name: 'c1', variant: { system: 'a' } },
+        { name: 'c2', variant: { system: 'b' } }
+      ],
+      reports: { enabled: false },
+      budget: { maxConsecutiveErrors: 5 }
+    })
+    let l2Idx = 0
+    const seedGuardRes = runCampaign(seedGuardLoaded, {
+      archiveDir: join(dir, 'arch-seed-guard'),
+      tools: {
+        runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }),
+        runEvalJson(req) {
+          if (req.action === 'compare') return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+          l2Idx += 1
+          const agg = makeFakeAggregate(l2Idx === 1 ? 'c1' : 'c2', { passRate: 1, basePassRate: l2Idx === 1 ? 0 : 0.75 })
+          if (l2Idx === 1) agg.groups.baseline.binary.error = 1
+          return agg
+        },
+        runReader() {}
+      }
+    })
+    assert.equal(seedGuardRes.candidates.find(c => c.id === 'c1').status, 'error')
+    assert.equal(seedGuardRes.candidates.find(c => c.id === 'c2').status, 'admitted')
+    assert.equal(seedGuardRes.candidates.find(c => c.id === 'seed').metrics.passRate, 0.75)
+
+    // 3. Distinct patch filenames (seed.yml vs c1.yml) pair root entrypoints without double-counting
+    const patchDir = join(dir, 'patches')
+    mkdirSync(patchDir, { recursive: true })
+    const seedPatch = join(patchDir, 'seed.yml')
+    const candPatch = join(patchDir, 'c1.yml')
+    const sharedLines = Array.from({ length: 12 }, (_, i) => `line_${i}: value_${i}`)
+    writeFileSync(seedPatch, sharedLines.join('\n') + '\n')
+    const edited = [...sharedLines]
+    edited[3] = 'line_3: updated_3'
+    writeFileSync(candPatch, edited.join('\n') + '\n')
+
+    const archSnap = join(dir, 'arch-pair')
+    const seedSnap = materializeHarnessSnapshot({
+      archiveDir: archSnap,
+      baseDir: dir,
+      candidateId: 'seed',
+      variant: { patch: seedPatch }
+    })
+    const candSnap = materializeHarnessSnapshot({
+      archiveDir: archSnap,
+      baseDir: dir,
+      candidateId: 'c1',
+      parentId: 'seed',
+      variant: { patch: candPatch },
+      variantDelta: { patch: candPatch },
+      parentCandidate: { harness: seedSnap.summary }
+    })
+    const budgetRes = evaluateMutationBudget({
+      mutationCfg: { maxChangedFiles: 1, maxChangedLines: 2 },
+      parentVariant: { patch: seedPatch },
+      candVariant: { patch: candPatch },
+      parentManifest: seedSnap.manifest,
+      candManifest: candSnap.manifest,
+      parentHarnessDir: seedSnap.harnessDir,
+      candHarnessDir: candSnap.harnessDir
+    })
+    assert.equal(budgetRes.passed, true, budgetRes.violations.join('; '))
+    assert.equal(budgetRes.changedFiles.length, 1)
+    assert.equal(budgetRes.changedLines, 2) // 1 deleted + 1 added line, NOT 24
+
+    // 4. String-form ev.command and DATA_EXTS args are frozen by buildEvalFreezeManifest
+    const strHelper = join(dir, 'str-helper.mjs')
+    const strJudge = join(dir, 'str-judge.mjs')
+    const strData = join(dir, 'expected.json')
+    const strSpec = join(dir, 'str-spec.yaml')
+    writeFileSync(strHelper, 'export const OK = true\n')
+    writeFileSync(strJudge, "import { OK } from './str-helper.mjs'\nconsole.log(OK)\n")
+    writeFileSync(strData, '{"ok":true}\n')
+    writeFileSync(strSpec, [
+      'version: 1',
+      'task: str-cmd',
+      'evaluators:',
+      '  - id: j',
+      '    type: command',
+      '    command: "node ./str-judge.mjs ./expected.json"'
+    ].join('\n'))
+    const manifest = buildEvalFreezeManifest({
+      tasks: [{ id: 't1', spec: strSpec }]
+    }, { baseDir: dir })
+    const frozenPaths = manifest.files.map(f => f.path)
+    assert.ok(frozenPaths.includes(strJudge))
+    assert.ok(frozenPaths.includes(strHelper))
+    assert.ok(frozenPaths.includes(strData))
+    writeFileSync(strHelper, 'export const OK = false\n')
+    assert.throws(() => verifyEvalFreeze(manifest), /Eval freeze violation/)
+
+    // 5. maxSeed* rejected in canary.admission and non-seed validation.admission
+    assert.throws(
+      () => loadCampaignConfig({
+        version: 1,
+        campaign: 'bad-canary-seed',
+        tasks: [
+          { id: 't1', sessionId: 's1', at: 0, spec: specPath },
+          { id: 't2', sessionId: 's2', at: 0, spec: specPath }
+        ],
+        canary: { tasks: ['t1'], admission: { maxSeedPassRateDrop: 0.1 } },
+        candidates: [{ name: 'c1', variant: { system: 'x' } }]
+      }),
+      /canary\.admission\.maxSeedPassRateDrop/
+    )
+    assert.throws(
+      () => loadCampaignConfig({
+        version: 1,
+        campaign: 'bad-val-seed',
+        tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+        validation: {
+          tasks: [{ id: 'v1', sessionId: 'vs1', at: 0, spec: specPath }],
+          baselineMode: 'parent',
+          admission: { maxSeedTreeStepsRatio: 1.2 }
+        },
+        candidates: [{ name: 'c1', variant: { system: 'x' } }]
+      }),
+      /validation\.admission\.maxSeedTreeStepsRatio/
+    )
+
+    // 6. Phase 3 holdout operational exception records state.holdout.status === 'error' and retries on --resume
+    const holdErrLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'hold-err-retry',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      holdout: { tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: specPath }], repeats: 1 },
+      candidates: [{ name: 'win', variant: { system: 'w' } }],
+      reports: { enabled: false },
+      budget: { maxReplayCalls: 5 }
+    })
+    let holdCalls = 0
+    const holdErrTools = {
+      runReplayJson(req) {
+        if (req.id === 'hs1') {
+          holdCalls += 1
+          if (holdCalls === 1) throw new Error('holdout infra timeout')
+        }
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('win', { passRate: 1, basePassRate: 0.5 }),
+      runReader() {}
+    }
+    const holdErrArch = join(dir, 'arch-hold-err')
+    const r1 = runCampaign(holdErrLoaded, { archiveDir: holdErrArch, tools: holdErrTools })
+    assert.equal(r1.status, 'completed')
+    assert.equal(r1.holdout.status, 'error')
+    assert.match(r1.holdout.reason, /holdout infra timeout/)
+    assert.ok(readFileSync(join(holdErrArch, 'summary.md'), 'utf8').includes('## Holdout Verification'))
+
+    const r2 = runCampaign(holdErrLoaded, { archiveDir: holdErrArch, resume: true, tools: holdErrTools })
+    assert.equal(holdCalls, 2)
+    assert.equal(r2.holdout.status, 'admitted')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+

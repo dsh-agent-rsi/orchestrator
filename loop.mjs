@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import {
   appendArchiveEvent,
@@ -9,22 +9,32 @@ import {
   computeParetoFrontier,
   createArchive,
   extractCandidateMetrics,
+  holdoutTaskDir,
+  loadArchive,
   renderArchiveSummaryMd,
   saveArchiveState,
   selectBestCandidate,
   selectParent,
+  stageWorktreesDir,
   taskDir,
   taskWorktreesDir,
+  validationTaskDir,
   writeJsonAtomic,
   writeTextAtomic
 } from './archive.mjs'
-import { maxReplayCallsPerCandidate, validateCandidateName } from './config.mjs'
+import { loadHoldoutConfig, maxReplayCallsPerCandidate, validateCandidateName } from './config.mjs'
+import {
+  buildEvalFreezeManifest,
+  evaluateMutationBudget,
+  materializeHarnessSnapshot,
+  verifyEvalFreeze
+} from './harness.mjs'
 
 function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-export function admitCandidate(candidateMetrics, baselineMetrics, aggregateComparison, admissionCfg = {}) {
+export function admitCandidate(candidateMetrics, baselineMetrics, aggregateComparison, admissionCfg = {}, { seedMetrics = null } = {}) {
   const mode = admissionCfg.mode ?? 'improve_or_maintain'
   const requireAggregatePass = admissionCfg.requireAggregatePass === true
   const aggStatus = aggregateComparison?.verdict?.status ?? null
@@ -33,25 +43,125 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
     return { status: 'inconclusive', reason: 'Missing candidate aggregate metrics.' }
   }
 
-  const reasons = []
-  let hasInconclusive = false
+  // 1. Operational evaluation error integrity check (before zero-pass / mode checks so errors remain retryable).
+  const maxEvalErrors = admissionCfg.maxEvalErrors ?? 0
+  const candErrorCount = finiteOrNull(candidateMetrics.errorCount) ?? 0
+  const baseErrorCount = finiteOrNull(baselineMetrics?.errorCount) ?? 0
+  if (candErrorCount > maxEvalErrors || baseErrorCount > maxEvalErrors) {
+    const detail = candErrorCount > maxEvalErrors
+      ? `candidate produced ${candErrorCount} error run(s)`
+      : `baseline produced ${baseErrorCount} error run(s)`
+    return {
+      status: 'error',
+      reason: `Evaluation ${detail} (> maxEvalErrors ${maxEvalErrors}).`
+    }
+  }
 
   if (requireAggregatePass) {
     if (aggStatus === 'error') return { status: 'error', reason: `Aggregate verdict errored: ${aggregateComparison?.verdict?.explain ?? ''}`.trim() }
     if (aggStatus === 'fail') return { status: 'rejected', reason: `Aggregate verdict failed: ${aggregateComparison?.verdict?.explain ?? ''}`.trim() }
-    if (aggStatus !== 'pass') {
-      hasInconclusive = true
-      reasons.push(`aggregate status is ${aggStatus ?? 'missing'}`)
+  } else if (mode === 'pass' && aggStatus === 'error') {
+    return { status: 'error', reason: 'Aggregate verdict errored.' }
+  }
+
+  const reasons = []
+  let hasInconclusive = false
+
+  if (requireAggregatePass && aggStatus !== 'pass') {
+    hasInconclusive = true
+    reasons.push(`aggregate status is ${aggStatus ?? 'missing'}`)
+  }
+
+  // 2. Reject 0% vs 0% fake admissions by default unless explicitly opted in.
+  const cprCheck = finiteOrNull(candidateMetrics.passRate)
+  const csprCheck = finiteOrNull(candidateMetrics.strictPassRate)
+  if (admissionCfg.allowZeroPass !== true) {
+    if (cprCheck !== null && cprCheck <= 0) {
+      return { status: 'rejected', reason: 'Candidate passRate is 0.000 (zero passing runs; set allowZeroPass: true to override).' }
+    }
+    if (csprCheck !== null && csprCheck <= 0) {
+      return { status: 'rejected', reason: 'Candidate strictPassRate is 0.000 (zero passing runs; set allowZeroPass: true to override).' }
     }
   }
 
+  // 3. Pair completeness and inconclusive-rate integrity checks.
+  const regObj = aggregateComparison?.regression ?? null
+  if (admissionCfg.requireCompletePairs === true) {
+    const completePairs = regObj && typeof regObj.completePairs === 'boolean'
+      ? regObj.completePairs
+      : (typeof candidateMetrics.completePairs === 'boolean' ? candidateMetrics.completePairs : null)
+    if (completePairs === false) {
+      const excl = regObj?.excludedTasks ?? 0
+      const unpB = regObj?.unpairedBaselineTasks ?? 0
+      const unpT = regObj?.unpairedTreatmentTasks ?? 0
+      if (unpB > 0 || unpT > 0) {
+        return { status: 'rejected', reason: `Incomplete task pairs (unpaired baseline=${unpB}, treatment=${unpT}).` }
+      }
+      hasInconclusive = true
+      reasons.push(`incomplete task pairs (excludedTasks=${excl})`)
+    } else if (completePairs === null) {
+      hasInconclusive = true
+      reasons.push('missing completePairs metadata')
+    }
+  }
+
+  if (admissionCfg.maxInconclusiveRate !== undefined) {
+    const ir = finiteOrNull(candidateMetrics.inconclusiveRate)
+    if (ir === null) {
+      hasInconclusive = true
+      reasons.push('inconclusiveRate is N/A')
+    } else if (ir > admissionCfg.maxInconclusiveRate) {
+      return { status: 'rejected', reason: `inconclusiveRate ${ir.toFixed(3)} > maxInconclusiveRate ${admissionCfg.maxInconclusiveRate}` }
+    }
+  }
+
+  if (admissionCfg.minStrictPassRate !== undefined) {
+    if (csprCheck === null) {
+      hasInconclusive = true
+      reasons.push('strictPassRate is N/A')
+    } else if (csprCheck < admissionCfg.minStrictPassRate) {
+      return { status: 'rejected', reason: `strictPassRate ${csprCheck.toFixed(3)} < minStrictPassRate ${admissionCfg.minStrictPassRate}` }
+    }
+  }
+
+  // 4. Paired regression gates (prevent silent trade-offs where overall pass rate stays flat).
+  if (admissionCfg.maxRegressions !== undefined) {
+    const rc = finiteOrNull(regObj?.regressedCount ?? candidateMetrics.regressedCount)
+    if (rc === null) {
+      hasInconclusive = true
+      reasons.push('regressedCount is N/A')
+    } else if (rc > admissionCfg.maxRegressions) {
+      return { status: 'rejected', reason: `regressedCount ${rc} > maxRegressions ${admissionCfg.maxRegressions}` }
+    }
+  }
+
+  if (admissionCfg.maxRegressionRate !== undefined) {
+    const rr = finiteOrNull(regObj?.regressionRate ?? candidateMetrics.regressionRate)
+    if (rr === null) {
+      hasInconclusive = true
+      reasons.push('regressionRate is N/A')
+    } else if (rr > admissionCfg.maxRegressionRate) {
+      return { status: 'rejected', reason: `regressionRate ${rr.toFixed(3)} > maxRegressionRate ${admissionCfg.maxRegressionRate}` }
+    }
+  }
+
+  if (admissionCfg.maxStrictRegressionRate !== undefined) {
+    const srr = finiteOrNull(regObj?.strictRegressionRate ?? candidateMetrics.strictRegressionRate)
+    if (srr === null) {
+      hasInconclusive = true
+      reasons.push('strictRegressionRate is N/A')
+    } else if (srr > admissionCfg.maxStrictRegressionRate) {
+      return { status: 'rejected', reason: `strictRegressionRate ${srr.toFixed(3)} > maxStrictRegressionRate ${admissionCfg.maxStrictRegressionRate}` }
+    }
+  }
+
+  // 5. Absolute pass rate & resource caps.
   if (admissionCfg.minPassRate !== undefined) {
-    const pr = finiteOrNull(candidateMetrics.passRate)
-    if (pr === null) {
+    if (cprCheck === null) {
       hasInconclusive = true
       reasons.push('passRate is N/A')
-    } else if (pr < admissionCfg.minPassRate) {
-      return { status: 'rejected', reason: `passRate ${pr.toFixed(3)} < minPassRate ${admissionCfg.minPassRate}` }
+    } else if (cprCheck < admissionCfg.minPassRate) {
+      return { status: 'rejected', reason: `passRate ${cprCheck.toFixed(3)} < minPassRate ${admissionCfg.minPassRate}` }
     }
   }
 
@@ -75,21 +185,57 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
     }
   }
 
+  // 6. Cached seed drift guards (global anti-drift anchor when evolving from parent).
+  if (admissionCfg.maxSeedPassRateDrop !== undefined) {
+    const spr = finiteOrNull(seedMetrics?.passRate)
+    if (cprCheck === null || spr === null) {
+      hasInconclusive = true
+      reasons.push('missing passRate for seed drift check')
+    } else if (spr - cprCheck > admissionCfg.maxSeedPassRateDrop + 1e-12) {
+      return { status: 'rejected', reason: `passRate dropped ${(spr - cprCheck).toFixed(3)} from seed ${spr.toFixed(3)} (> maxSeedPassRateDrop ${admissionCfg.maxSeedPassRateDrop})` }
+    }
+  }
+
+  if (admissionCfg.maxSeedTreeStepsRatio !== undefined) {
+    const cts = finiteOrNull(candidateMetrics.treeSteps)
+    const sts = finiteOrNull(seedMetrics?.treeSteps)
+    if (cts === null || sts === null || sts <= 0) {
+      hasInconclusive = true
+      reasons.push('missing positive seed treeSteps for drift check')
+    } else if (cts / sts > admissionCfg.maxSeedTreeStepsRatio + 1e-12) {
+      return { status: 'rejected', reason: `treeSteps ratio ${(cts / sts).toFixed(3)} vs seed ${sts} > maxSeedTreeStepsRatio ${admissionCfg.maxSeedTreeStepsRatio}` }
+    }
+  }
+
+  if (admissionCfg.maxSeedTreeOutputTokensRatio !== undefined) {
+    const cto = finiteOrNull(candidateMetrics.treeOutputTokens)
+    const sto = finiteOrNull(seedMetrics?.treeOutputTokens)
+    if (cto === null || sto === null || sto <= 0) {
+      hasInconclusive = true
+      reasons.push('missing positive seed treeOutputTokens for drift check')
+    } else if (cto / sto > admissionCfg.maxSeedTreeOutputTokensRatio + 1e-12) {
+      return { status: 'rejected', reason: `treeOutputTokens ratio ${(cto / sto).toFixed(3)} vs seed ${sto} > maxSeedTreeOutputTokensRatio ${admissionCfg.maxSeedTreeOutputTokensRatio}` }
+    }
+  }
+
+  // 7. Primary admission mode.
   if (mode === 'pass') {
-    if (aggStatus === 'error') return { status: 'error', reason: 'Aggregate verdict errored.' }
     if (aggStatus === 'fail') return { status: 'rejected', reason: 'Aggregate verdict failed.' }
     if (aggStatus !== 'pass') {
       hasInconclusive = true
       reasons.push(`aggregate status is ${aggStatus ?? 'missing'}`)
     }
   } else if (mode === 'improve_or_maintain') {
-    const cpr = finiteOrNull(candidateMetrics.passRate)
     const bpr = finiteOrNull(baselineMetrics?.passRate)
-    if (cpr === null || bpr === null) {
+    if (cprCheck === null || bpr === null) {
       hasInconclusive = true
       reasons.push('missing passRate for baseline comparison')
-    } else if (cpr < bpr) {
-      return { status: 'rejected', reason: `passRate regressed (${cpr.toFixed(3)} < baseline ${bpr.toFixed(3)})` }
+    } else if (cprCheck < bpr) {
+      return { status: 'rejected', reason: `passRate regressed (${cprCheck.toFixed(3)} < baseline ${bpr.toFixed(3)})` }
+    }
+    const bspr = finiteOrNull(baselineMetrics?.strictPassRate)
+    if (csprCheck !== null && bspr !== null && csprCheck < bspr - 1e-12) {
+      return { status: 'rejected', reason: `strictPassRate regressed (${csprCheck.toFixed(3)} < baseline ${bspr.toFixed(3)})` }
     }
   } else if (mode === 'pareto_non_dominated') {
     const rel = compareParetoPair({ metrics: candidateMetrics }, { metrics: baselineMetrics })
@@ -122,8 +268,11 @@ function summarizeCandidatesForProposer(state) {
     variant: c.variant,
     metrics: c.metrics,
     ...(c.stage !== undefined && { stage: c.stage }),
+    ...(c.complexity !== undefined && { complexity: c.complexity }),
+    ...(c.mutation !== undefined && { mutation: c.mutation }),
     ...(c.preflight !== undefined && { preflight: c.preflight }),
-    ...(c.canary !== undefined && { canary: c.canary })
+    ...(c.canary !== undefined && { canary: c.canary }),
+    ...(c.validation !== undefined && { validation: c.validation })
   }))
 }
 
@@ -162,9 +311,45 @@ function renderReports({ archiveDir, candDir, candidateId, aggregateResult, eval
   return out
 }
 
+function checkEvalFreeze(archiveDir, state, round, candidateId = null) {
+  if (!state?.evalFreeze) return
+  try {
+    verifyEvalFreeze(state.evalFreeze)
+  } catch (err) {
+    if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+      appendArchiveEvent(archiveDir, {
+        event: 'eval_freeze_violation',
+        round,
+        ...(candidateId && { candidateId }),
+        error: err.message
+      })
+    }
+    throw err
+  }
+}
+
+function resolveExecVariant(candidate) {
+  if (!candidate) return {}
+  const base = { ...(candidate.variant ?? {}) }
+  if (candidate.harness?.dir && existsSync(candidate.harness.manifestPath)) {
+    try {
+      const manifest = JSON.parse(readFileSync(candidate.harness.manifestPath, 'utf8'))
+      if (manifest.patchSnapshotRelPath) {
+        base.patch = join(candidate.harness.dir, manifest.patchSnapshotRelPath)
+      }
+    } catch {
+      // Fall back to recorded variant if manifest cannot be read
+    }
+  }
+  return base
+}
+
 function runTaskEvaluation({
+  archiveDir,
   state,
   config,
+  projectOverride,
+  round = 0,
   task,
   candidateName,
   baselineVariant,
@@ -179,10 +364,11 @@ function runTaskEvaluation({
   mkdirSync(dirname(worktreesDir), { recursive: true })
   mkdirSync(outTaskDir, { recursive: true })
 
+  const activeProject = projectOverride !== undefined ? projectOverride : config.project
   const replayReq = {
     action: 'compare',
     id: task.sessionId,
-    ...(config.project !== undefined && { project: config.project }),
+    ...(activeProject !== undefined && { project: activeProject }),
     ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
     ...(task.store && { store: task.store }),
     out: worktreesDir,
@@ -199,6 +385,7 @@ function runTaskEvaluation({
   const replayCompare = tools.runReplayJson(replayReq)
   writeJsonAtomic(join(outTaskDir, 'replay-compare.json'), replayCompare)
 
+  checkEvalFreeze(archiveDir, state, round, candidateName)
   const evalCompare = tools.runEvalJson({
     action: 'compare',
     result: replayCompare,
@@ -377,15 +564,17 @@ function evaluateCandidate({
   round,
   tools
 }) {
+  const seedCandidate = state.candidates.find(c => c.id === 'seed') ?? null
   const baselineCandidate = config.baselineMode === 'parent'
     ? parentCandidate
-    : (state.candidates.find(c => c.id === 'seed') ?? parentCandidate)
+    : (seedCandidate ?? parentCandidate)
   const baselineVariant = baselineCandidate?.variant ?? {}
+  const baselineExecVariant = resolveExecVariant(baselineCandidate)
   const candVariant = effectiveVariant(parentCandidate?.variant, candidateSpec.variant)
   const candDir = candidateDir(archiveDir, candidateSpec.name)
   mkdirSync(candDir, { recursive: true })
   const now = new Date().toISOString()
-  const hasTieredGating = Boolean(config.preflight || config.canary)
+  const hasTieredGating = Boolean(config.mutation || config.preflight || config.canary || config.validation)
 
   const record = {
     id: candidateSpec.name,
@@ -403,12 +592,67 @@ function evaluateCandidate({
     createdAt: now
   }
 
-  let currentStage = config.preflight ? 'preflight' : (config.canary ? 'canary' : 'full')
+  let currentStage = config.mutation ? 'mutation' : (config.preflight ? 'preflight' : (config.canary ? 'canary' : 'full'))
   let finalizedEarly = false
+  let evalTampered = false
+  let candExecVariant = candVariant
 
   try {
+    // Stage 0a: materialize immutable candidate harness snapshot & complexity metrics
+    const includeFiles = config.mutation?.includeFiles ?? []
+    const snap = materializeHarnessSnapshot({
+      archiveDir,
+      baseDir,
+      candidateId: candidateSpec.name,
+      parentId: record.parentId,
+      variant: candVariant,
+      variantDelta: record.variantDelta,
+      parentCandidate,
+      includeFiles
+    })
+    record.harness = snap.summary
+    record.complexity = snap.complexity
+    candExecVariant = snap.execVariant
+
+    // Stage 0b: structural mutation budget trust region (0 LLM tokens)
+    if (config.mutation) {
+      currentStage = 'mutation'
+      let parentManifest = { files: [], filesHash: '' }
+      const parentHarnessDir = parentCandidate?.harness?.dir ?? null
+      if (parentHarnessDir && existsSync(parentCandidate.harness.manifestPath)) {
+        parentManifest = JSON.parse(readFileSync(parentCandidate.harness.manifestPath, 'utf8'))
+      }
+      const mutation = evaluateMutationBudget({
+        mutationCfg: config.mutation,
+        parentVariant: parentCandidate?.variant ?? {},
+        candVariant,
+        parentManifest,
+        candManifest: snap.manifest,
+        parentHarnessDir,
+        candHarnessDir: snap.harnessDir
+      })
+      record.mutation = mutation
+      appendArchiveEvent(archiveDir, {
+        event: 'mutation_checked',
+        round,
+        candidateId: record.id,
+        passed: mutation.passed,
+        changedFields: mutation.changedFields,
+        changedFiles: mutation.changedFiles.length,
+        changedLines: mutation.changedLines,
+        changedChars: mutation.changedChars
+      })
+      if (!mutation.passed) {
+        record.status = 'rejected'
+        record.stage = 'mutation'
+        record.reason = `Mutation budget exceeded: ${mutation.violations.join('; ')}`
+        state.budgetUsed.consecutiveErrors = 0
+        finalizedEarly = true
+      }
+    }
+
     // Stage L0: deterministic preflight checks (0 LLM tokens)
-    if (config.preflight) {
+    if (!finalizedEarly && config.preflight) {
       currentStage = 'preflight'
       const { summary, firstFail, firstError } = runPreflightStage({
         archiveDir,
@@ -418,11 +662,12 @@ function evaluateCandidate({
         record,
         parentCandidate,
         baselineCandidate,
-        baselineVariant,
-        candVariant,
+        baselineVariant: baselineExecVariant,
+        candVariant: candExecVariant,
         round,
         tools
       })
+      checkEvalFreeze(archiveDir, state, round, record.id)
       record.preflight = summary
       if (summary.status === 'fail') {
         record.status = 'rejected'
@@ -456,12 +701,14 @@ function evaluateCandidate({
           ? taskWorktreesDir(archiveDir, candidateSpec.name, task.id)
           : canaryWorktreesDir(archiveDir, candidateSpec.name, task.id)
         const entry = runTaskEvaluation({
+          archiveDir,
           state,
           config,
+          round,
           task,
           candidateName: candidateSpec.name,
-          baselineVariant,
-          candVariant,
+          baselineVariant: baselineExecVariant,
+          candVariant: candExecVariant,
           repeats: config.canary.repeats,
           outTaskDir,
           worktreesDir,
@@ -479,6 +726,7 @@ function evaluateCandidate({
         result: canaryAggInput,
         ...(config.canary.aggregateConfig && { config: config.canary.aggregateConfig })
       }
+      checkEvalFreeze(archiveDir, state, round, record.id)
       const canaryAggregateResult = tools.runEvalJson(canaryAggReq)
       writeJsonAtomic(join(candDir, 'canary', 'eval-aggregate.json'), canaryAggregateResult)
 
@@ -488,7 +736,7 @@ function evaluateCandidate({
         ? canaryAggregateResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
         : null
       // Never fall back to full-L2 seed.metrics when evaluating partial canary results.
-      const canaryAdmission = admitCandidate(canaryCandMetrics, canaryBaseMetrics, canaryAggComp, config.canary.admission)
+      const canaryAdmission = admitCandidate(canaryCandMetrics, canaryBaseMetrics, canaryAggComp, config.canary.admission, { seedMetrics: null })
       const promoted = canaryAdmission.status === 'admitted' || canaryAdmission.status === 'inconclusive'
 
       record.canary = {
@@ -527,7 +775,7 @@ function evaluateCandidate({
       }
     }
 
-    // Stage L2: full evaluation across all tasks and repeats
+    // Stage L2: full evaluation across all search tasks and repeats
     if (!finalizedEarly) {
       currentStage = 'full'
       const evalResults = []
@@ -537,12 +785,14 @@ function evaluateCandidate({
           continue
         }
         const entry = runTaskEvaluation({
+          archiveDir,
           state,
           config,
+          round,
           task,
           candidateName: candidateSpec.name,
-          baselineVariant,
-          candVariant,
+          baselineVariant: baselineExecVariant,
+          candVariant: candExecVariant,
           repeats: config.repeats,
           outTaskDir: taskDir(archiveDir, candidateSpec.name, task.id),
           worktreesDir: taskWorktreesDir(archiveDir, candidateSpec.name, task.id),
@@ -559,18 +809,30 @@ function evaluateCandidate({
         result: aggInput,
         ...(config.aggregateConfig && { config: config.aggregateConfig })
       }
+      checkEvalFreeze(archiveDir, state, round, record.id)
       const aggregateResult = tools.runEvalJson(aggReq)
       writeJsonAtomic(join(candDir, 'eval-aggregate.json'), aggregateResult)
 
       const candMetrics = extractCandidateMetrics(aggregateResult, candidateSpec.name)
       const baseMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
-      if (baselineCandidate?.id === 'seed' && baselineCandidate.metrics === null && baseMetrics !== null) {
+      if (
+        baselineCandidate?.id === 'seed' &&
+        baselineCandidate.metrics === null &&
+        baseMetrics !== null &&
+        (finiteOrNull(baseMetrics.errorCount) ?? 0) === 0
+      ) {
         baselineCandidate.metrics = baseMetrics
       }
       const aggComp = Array.isArray(aggregateResult.comparisons)
         ? aggregateResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
         : null
-      const admission = admitCandidate(candMetrics, baseMetrics ?? baselineCandidate?.metrics ?? null, aggComp, config.admission)
+      const admission = admitCandidate(
+        candMetrics,
+        baseMetrics ?? baselineCandidate?.metrics ?? null,
+        aggComp,
+        config.admission,
+        { seedMetrics: seedCandidate?.metrics ?? null }
+      )
 
       record.status = admission.status
       record.reason = admission.reason
@@ -599,6 +861,91 @@ function evaluateCandidate({
           })
         }
       }
+
+      // Stage L3: optional in-loop Validation set (sanitized aggregate metrics only; no task IDs leaked to proposer)
+      if (record.status === 'admitted' && config.validation) {
+        currentStage = 'validation'
+        const valBaselineCand = config.validation.baselineMode === 'parent'
+          ? parentCandidate
+          : (seedCandidate ?? parentCandidate)
+        const valBaselineExecVariant = resolveExecVariant(valBaselineCand)
+        const valEvalResults = []
+        for (const task of config.validation.tasks) {
+          const entry = runTaskEvaluation({
+            archiveDir,
+            state,
+            config,
+            round,
+            task,
+            candidateName: candidateSpec.name,
+            baselineVariant: valBaselineExecVariant,
+            candVariant: candExecVariant,
+            repeats: config.validation.repeats,
+            outTaskDir: validationTaskDir(archiveDir, candidateSpec.name, task.id),
+            worktreesDir: stageWorktreesDir(archiveDir, 'validation', candidateSpec.name, task.id),
+            tools
+          })
+          valEvalResults.push(entry)
+        }
+        const valAggInput = valEvalResults.length === 1
+          ? valEvalResults[0].evalCompare
+          : { tasks: valEvalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+        const valAggReq = {
+          action: 'aggregate',
+          result: valAggInput,
+          ...(config.validation.aggregateConfig && { config: config.validation.aggregateConfig })
+        }
+        checkEvalFreeze(archiveDir, state, round, record.id)
+        const valAggResult = tools.runEvalJson(valAggReq)
+        writeJsonAtomic(join(candDir, 'validation', 'eval-aggregate.json'), valAggResult)
+
+        const valCandMetrics = extractCandidateMetrics(valAggResult, candidateSpec.name)
+        const valBaseMetrics = extractCandidateMetrics(valAggResult, 'baseline')
+        const valAggComp = Array.isArray(valAggResult.comparisons)
+          ? valAggResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
+          : null
+        const valAdmission = admitCandidate(
+          valCandMetrics,
+          valBaseMetrics,
+          valAggComp,
+          config.validation.admission,
+          { seedMetrics: config.validation.baselineMode === 'seed' ? valBaseMetrics : null }
+        )
+        // Expose strictly sanitized aggregate numbers (no task IDs, sessionIds, or raw explain text).
+        record.validation = {
+          status: valAdmission.status,
+          baselineMode: config.validation.baselineMode,
+          taskCount: config.validation.tasks.length,
+          repeats: config.validation.repeats,
+          metrics: valCandMetrics
+            ? {
+              passRate: valCandMetrics.passRate,
+              strictPassRate: valCandMetrics.strictPassRate,
+              score: valCandMetrics.score,
+              treeSteps: valCandMetrics.treeSteps,
+              treeOutputTokens: valCandMetrics.treeOutputTokens,
+              regressionRate: valCandMetrics.regressionRate,
+              strictRegressionRate: valCandMetrics.strictRegressionRate
+            }
+            : null
+        }
+        record.stage = 'validation'
+        appendArchiveEvent(archiveDir, {
+          event: 'validation_completed',
+          round,
+          candidateId: record.id,
+          status: valAdmission.status,
+          taskCount: config.validation.tasks.length,
+          repeats: config.validation.repeats
+        })
+        if (valAdmission.status !== 'admitted') {
+          record.status = valAdmission.status
+          record.reason = valAdmission.status === 'error'
+            ? 'Validation error: evaluation produced operational error(s).'
+            : `Validation ${valAdmission.status}: aggregate gate did not pass.`
+        }
+      }
+
       if (record.status === 'error') {
         state.budgetUsed.consecutiveErrors += 1
       } else {
@@ -610,6 +957,9 @@ function evaluateCandidate({
     if (hasTieredGating) record.stage = currentStage
     record.reason = err.message
     state.budgetUsed.consecutiveErrors += 1
+    if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+      evalTampered = true
+    }
   }
 
   writeJsonAtomic(join(candDir, 'candidate.json'), record)
@@ -631,7 +981,106 @@ function evaluateCandidate({
     ...(record.stage !== undefined && { stage: record.stage }),
     reason: record.reason
   })
-  return record
+  return { record, evalTampered }
+}
+
+export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, tools, state: existingState } = {}) {
+  const loaded = existingState ? { dir: archiveDir, state: existingState } : loadArchive(archiveDir)
+  const { dir, state } = loaded
+  const holdout = loadHoldoutConfig(holdoutInput, { project: state.project })
+
+  const targetId = candidateId || state.bestCandidateId
+  if (!targetId || targetId === 'seed') {
+    throw new Error('No admitted non-seed candidate available for holdout verification')
+  }
+  const targetCandidate = state.candidates.find(c => c.id === targetId)
+  if (!targetCandidate) {
+    throw new Error(`Holdout target candidate not found: "${targetId}"`)
+  }
+  const seedCandidate = state.candidates.find(c => c.id === 'seed')
+  if (!seedCandidate) {
+    throw new Error('Archive is missing seed candidate required for Fresh Seed holdout verification')
+  }
+
+  const seedExecVariant = resolveExecVariant(seedCandidate)
+  const targetExecVariant = resolveExecVariant(targetCandidate)
+  const holdoutDir = join(dir, 'holdout', targetId)
+  mkdirSync(holdoutDir, { recursive: true })
+
+  const pseudoConfig = { project: holdout.project }
+  const evalResults = []
+  for (const task of holdout.tasks) {
+    const entry = runTaskEvaluation({
+      archiveDir: dir,
+      state,
+      config: pseudoConfig,
+      projectOverride: holdout.project,
+      round: state.round,
+      task,
+      candidateName: targetId,
+      baselineVariant: seedExecVariant,
+      candVariant: targetExecVariant,
+      repeats: holdout.repeats,
+      outTaskDir: holdoutTaskDir(dir, targetId, task.id),
+      worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),
+      tools
+    })
+    evalResults.push(entry)
+  }
+
+  const aggInput = evalResults.length === 1
+    ? evalResults[0].evalCompare
+    : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+  const aggReq = {
+    action: 'aggregate',
+    result: aggInput,
+    ...(holdout.aggregateConfig && { config: holdout.aggregateConfig })
+  }
+  checkEvalFreeze(dir, state, state.round, targetId)
+  const aggregateResult = tools.runEvalJson(aggReq)
+  writeJsonAtomic(join(holdoutDir, 'eval-aggregate.json'), aggregateResult)
+
+  const candMetrics = extractCandidateMetrics(aggregateResult, targetId)
+  const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
+  const aggComp = Array.isArray(aggregateResult.comparisons)
+    ? aggregateResult.comparisons.find(c => c.name === targetId) ?? null
+    : null
+  // Always evaluate against the Fresh Seed baseline paired on the exact same holdout run.
+  const admission = admitCandidate(candMetrics, freshSeedMetrics, aggComp, holdout.admission, { seedMetrics: freshSeedMetrics })
+
+  const result = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/orchestrator',
+    candidateId: targetId,
+    baselineId: 'seed (fresh)',
+    status: admission.status,
+    reason: admission.reason,
+    taskCount: holdout.tasks.length,
+    repeats: holdout.repeats,
+    metrics: candMetrics,
+    baselineMetrics: freshSeedMetrics,
+    aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
+    verifiedAt: new Date().toISOString(),
+    reportPath: join(holdoutDir, 'verification.json')
+  }
+  writeJsonAtomic(result.reportPath, result)
+  if (outPath) {
+    writeJsonAtomic(outPath, result)
+  }
+
+  state.holdout = result
+  saveArchiveState(dir, state)
+  writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(state))
+  appendArchiveEvent(dir, {
+    event: 'holdout_verified',
+    candidateId: targetId,
+    baselineId: 'seed (fresh)',
+    status: result.status,
+    taskCount: result.taskCount,
+    repeats: result.repeats,
+    reason: result.reason
+  })
+  return result
 }
 
 export function runCampaign(loadedConfig, { archiveDir, resume = false, tools }) {
@@ -654,7 +1103,37 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     appendArchiveEvent(dir, { event: 'campaign_resumed', round: state.round })
   }
 
+  // Build or verify deep eval freeze manifest when mutation.freezeEvalSpecs is enabled (default true when mutation is set).
+  if (config.mutation?.freezeEvalSpecs) {
+    if (!state.evalFreeze) {
+      state.evalFreeze = buildEvalFreezeManifest(config, { baseDir })
+      saveArchiveState(dir, state)
+    } else {
+      verifyEvalFreeze(state.evalFreeze)
+    }
+  }
+
+  // Ensure seed candidate has an immutable harness snapshot and baseline complexity metrics.
+  const seedCandidate = state.candidates.find(c => c.id === 'seed')
+  if (seedCandidate && !seedCandidate.harness) {
+    const includeFiles = config.mutation?.includeFiles ?? []
+    const seedSnap = materializeHarnessSnapshot({
+      archiveDir: dir,
+      baseDir,
+      candidateId: 'seed',
+      parentId: null,
+      variant: config.seedVariant ?? {},
+      variantDelta: config.seedVariant ?? {},
+      parentCandidate: null,
+      includeFiles
+    })
+    seedCandidate.harness = seedSnap.summary
+    seedCandidate.complexity = seedSnap.complexity
+    saveArchiveState(dir, state)
+  }
+
   const existingIds = new Set(state.candidates.filter(c => c.status !== 'error').map(c => c.id))
+  const holdoutReserve = config.holdout ? config.holdout.tasks.length : 0
   const requiredReplayCalls = maxReplayCallsPerCandidate(config)
   let stopReason = 'completed'
 
@@ -663,7 +1142,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       stopReason = 'budget_exhausted'
       return false
     }
-    if (state.budgetUsed.replayCalls + requiredReplayCalls > config.budget.maxReplayCalls) {
+    if (state.budgetUsed.replayCalls + requiredReplayCalls + holdoutReserve > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
       return false
     }
@@ -682,7 +1161,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       stopReason = 'budget_exhausted'
       break
     }
-    if (state.budgetUsed.replayCalls + requiredReplayCalls > config.budget.maxReplayCalls) {
+    if (state.budgetUsed.replayCalls + requiredReplayCalls + holdoutReserve > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
       break
     }
@@ -694,7 +1173,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     if (!parentCandidate) {
       throw new Error(`Candidate "${spec.name}" references unknown parentId "${spec.parentId}"`)
     }
-    evaluateCandidate({
+    const { evalTampered } = evaluateCandidate({
       archiveDir: dir,
       baseDir,
       state,
@@ -705,6 +1184,10 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       tools
     })
     existingIds.add(spec.name)
+    if (evalTampered) {
+      stopReason = 'eval_tampered'
+      break
+    }
     if (state.budgetUsed.consecutiveErrors >= config.budget.maxConsecutiveErrors) {
       stopReason = 'consecutive_errors'
       break
@@ -745,8 +1228,13 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       let proposerOutput
       try {
         proposerOutput = tools.runProposer(proposerInput, config.proposer, { baseDir })
+        checkEvalFreeze(dir, state, nextRound)
         writeJsonAtomic(join(roundDir, 'proposer-output.json'), proposerOutput)
       } catch (err) {
+        if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+          stopReason = 'eval_tampered'
+          break
+        }
         state.budgetUsed.consecutiveErrors += 1
         appendArchiveEvent(dir, { event: 'proposer_error', round: nextRound, error: err.message })
         saveArchiveState(dir, state)
@@ -779,7 +1267,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           halted = true
           break
         }
-        evaluateCandidate({
+        const { evalTampered } = evaluateCandidate({
           archiveDir: dir,
           baseDir,
           state,
@@ -795,6 +1283,11 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           tools
         })
         existingIds.add(name)
+        if (evalTampered) {
+          stopReason = 'eval_tampered'
+          halted = true
+          break
+        }
         if (state.budgetUsed.consecutiveErrors >= config.budget.maxConsecutiveErrors) {
           stopReason = 'consecutive_errors'
           halted = true
@@ -805,7 +1298,41 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     }
   }
 
-  state.status = stopReason === 'consecutive_errors' ? 'error' : 'completed'
+  // Phase 3: post-search independent Holdout verification (Fresh Seed paired; never fed back to proposer)
+  if (
+    config.holdout &&
+    stopReason !== 'eval_tampered' &&
+    state.bestCandidateId &&
+    state.bestCandidateId !== 'seed' &&
+    !(state.holdout && state.holdout.candidateId === state.bestCandidateId && state.holdout.status !== 'error') &&
+    state.budgetUsed.replayCalls + config.holdout.tasks.length <= config.budget.maxReplayCalls
+  ) {
+    try {
+      verifyHoldout(dir, config.holdout, { candidateId: state.bestCandidateId, tools, state })
+    } catch (err) {
+      if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+        stopReason = 'eval_tampered'
+      } else {
+        state.holdout = {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/orchestrator',
+          candidateId: state.bestCandidateId,
+          baselineId: 'seed (fresh)',
+          status: 'error',
+          reason: err.message,
+          taskCount: config.holdout.tasks.length,
+          repeats: config.holdout.repeats,
+          metrics: null,
+          baselineMetrics: null,
+          aggregateVerdict: null,
+          verifiedAt: new Date().toISOString()
+        }
+        appendArchiveEvent(dir, { event: 'holdout_error', candidateId: state.bestCandidateId, error: err.message })
+      }
+    }
+  }
+
+  state.status = (stopReason === 'consecutive_errors' || stopReason === 'eval_tampered') ? 'error' : 'completed'
   state.stopReason = stopReason
   state.finishedAt = new Date().toISOString()
   updateFrontierAndBest(state)
@@ -831,6 +1358,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     budgetUsed: state.budgetUsed,
     candidateCount: state.candidates.length,
     summaryPath: join(dir, 'summary.md'),
+    ...(state.holdout !== undefined && { holdout: state.holdout }),
     candidates: state.candidates
   }
 }

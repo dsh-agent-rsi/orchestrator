@@ -3,16 +3,16 @@ import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
-export const ACTIONS = Object.freeze(['validate', 'discover', 'run', 'status', 'report'])
+export const ACTIONS = Object.freeze(['validate', 'discover', 'run', 'status', 'report', 'verify'])
 export const TARGET_MODES = Object.freeze(['root', 'subagent'])
 export const SELECTION_POLICIES = Object.freeze(['best', 'pareto', 'latest_admitted', 'explore_ucb'])
 export const BASELINE_MODES = Object.freeze(['seed', 'parent'])
 export const ADMISSION_MODES = Object.freeze(['pass', 'improve_or_maintain', 'pareto_non_dominated'])
 export const CANDIDATE_STATUSES = Object.freeze(['seed', 'admitted', 'rejected', 'inconclusive', 'error'])
-export const CANDIDATE_STAGES = Object.freeze(['preflight', 'canary', 'full'])
+export const CANDIDATE_STAGES = Object.freeze(['mutation', 'preflight', 'canary', 'full', 'validation'])
 export const PREFLIGHT_WHEN = Object.freeze(['always', 'has_patch'])
 export const PREFLIGHT_FORMATS = Object.freeze(['exit_code', 'json'])
-export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals'])
+export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals', 'eval_tampered'])
 export const REPORT_FORMATS = Object.freeze(['html', 'md'])
 export const VARIANT_FIELDS = Object.freeze([
   'inject',
@@ -47,18 +47,53 @@ const TOP_KEYS = new Set([
   'baselineMode',
   'admission',
   'aggregateConfig',
+  'mutation',
   'preflight',
   'canary',
+  'validation',
+  'holdout',
   'reports',
   'budget'
 ])
 const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'maxSteps', 'maxTreeSteps', 'account', 'targetMode'])
 const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'variant'])
 const PROPOSER_KEYS = new Set(['command', 'timeoutMs', 'env', 'config', 'maxProposalsPerRound'])
-const ADMISSION_KEYS = new Set(['mode', 'minPassRate', 'maxTreeSteps', 'maxTreeOutputTokens', 'requireAggregatePass'])
+const ADMISSION_KEYS = new Set([
+  'mode',
+  'minPassRate',
+  'minStrictPassRate',
+  'maxTreeSteps',
+  'maxTreeOutputTokens',
+  'requireAggregatePass',
+  'maxRegressionRate',
+  'maxStrictRegressionRate',
+  'maxRegressions',
+  'maxEvalErrors',
+  'maxInconclusiveRate',
+  'requireCompletePairs',
+  'allowZeroPass',
+  'maxSeedPassRateDrop',
+  'maxSeedTreeStepsRatio',
+  'maxSeedTreeOutputTokensRatio'
+])
+const MUTATION_KEYS = new Set([
+  'allowFields',
+  'frozenFields',
+  'maxChangedFiles',
+  'maxChangedLines',
+  'maxChangedChars',
+  'maxTotalChars',
+  'maxTotalLines',
+  'maxSystemChars',
+  'includeFiles',
+  'extraFrozenFiles',
+  'freezeEvalSpecs'
+])
 const PREFLIGHT_KEYS = new Set(['checks', 'failFast'])
 const PREFLIGHT_CHECK_KEYS = new Set(['name', 'command', 'cwd', 'timeoutMs', 'env', 'when', 'format'])
 const CANARY_KEYS = new Set(['tasks', 'repeats', 'admission', 'aggregateConfig'])
+const VALIDATION_KEYS = new Set(['tasks', 'repeats', 'baselineMode', 'admission', 'aggregateConfig'])
+const HOLDOUT_KEYS = new Set(['version', 'project', 'tasks', 'repeats', 'admission', 'aggregateConfig'])
 const REPORTS_KEYS = new Set(['enabled', 'formats'])
 const BUDGET_KEYS = new Set(['maxRounds', 'maxCandidates', 'maxReplayCalls', 'maxConsecutiveErrors'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
@@ -209,43 +244,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   if (!ID_RE.test(campaign))
     throw new Error(`Invalid campaign "${campaign}": must match ${ID_RE}`)
 
-  if (!Array.isArray(raw.tasks) || raw.tasks.length === 0)
-    throw new Error('Campaign config requires a non-empty tasks array')
-  const seenTaskIds = new Set()
-  const tasks = raw.tasks.map((entry, idx) => {
-    const label = `tasks[${idx}]`
-    if (!isPlainObject(entry)) throw new Error(`Invalid ${label}: expected object`)
-    checkAllowedKeys(entry, TASK_KEYS, label)
-    const id = assertNonEmptyString(entry.id, `${label}.id`)
-    if (!ID_RE.test(id)) throw new Error(`Invalid ${label}.id "${id}": must match ${ID_RE}`)
-    if (seenTaskIds.has(id)) throw new Error(`Duplicate task id: ${id}`)
-    seenTaskIds.add(id)
-    const sessionId = assertNonEmptyString(entry.sessionId, `${label}.sessionId`)
-    const hasAt = entry.at !== undefined
-    const hasTurn = entry.turn !== undefined
-    if (hasAt === hasTurn) throw new Error(`${label} must specify exactly one of "at" or "turn"`)
-    const at = hasAt ? assertNonNegativeInt(entry.at, `${label}.at`) : undefined
-    const turn = hasTurn ? assertPositiveInt(entry.turn, `${label}.turn`) : undefined
-    const spec = resolveMaybeRelative(entry.spec, baseDir)
-    const store = entry.store !== undefined ? resolveMaybeRelative(entry.store, baseDir) : undefined
-    const maxSteps = entry.maxSteps !== undefined ? assertPositiveInt(entry.maxSteps, `${label}.maxSteps`) : undefined
-    const maxTreeSteps = entry.maxTreeSteps !== undefined ? assertPositiveInt(entry.maxTreeSteps, `${label}.maxTreeSteps`) : undefined
-    if (entry.account !== undefined && typeof entry.account !== 'boolean')
-      throw new Error(`Invalid ${label}.account: expected boolean`)
-    const targetMode = entry.targetMode !== undefined ? assertEnum(entry.targetMode, TARGET_MODES, `${label}.targetMode`) : 'root'
-    return {
-      id,
-      sessionId,
-      ...(at !== undefined && { at }),
-      ...(turn !== undefined && { turn }),
-      ...(store !== undefined && { store }),
-      spec,
-      ...(maxSteps !== undefined && { maxSteps }),
-      ...(maxTreeSteps !== undefined && { maxTreeSteps }),
-      ...(entry.account !== undefined && { account: entry.account }),
-      targetMode
-    }
-  })
+  const tasks = validateTasks(raw.tasks, { baseDir, label: 'tasks' })
 
   const repeats = raw.repeats !== undefined ? assertPositiveInt(raw.repeats, 'repeats', { min: 1, max: 20 }) : 1
   const seedVariant = validateVariant(raw.seedVariant, { baseDir })
@@ -306,11 +305,21 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
 
   const admission = validateAdmission(raw.admission, 'admission')
   const aggregateConfig = validateAggregateConfigField(raw.aggregateConfig, baseDir, 'aggregateConfig')
+  const mutation = raw.mutation !== undefined && raw.mutation !== null
+    ? validateMutation(raw.mutation, { baseDir })
+    : undefined
   const preflight = raw.preflight !== undefined && raw.preflight !== null
     ? validatePreflight(raw.preflight, { baseDir })
     : undefined
   const canary = raw.canary !== undefined && raw.canary !== null
     ? validateCanary(raw.canary, { tasks, repeats, baseDir })
+    : undefined
+  const project = raw.project !== undefined ? validateProjectName(raw.project) : undefined
+  const validation = raw.validation !== undefined && raw.validation !== null
+    ? validateValidation(raw.validation, { tasks, repeats, baseDir })
+    : undefined
+  const holdout = raw.holdout !== undefined && raw.holdout !== null
+    ? validateHoldout(raw.holdout, { baseDir, campaignTasks: tasks, validationTasks: validation?.tasks ?? [], project })
     : undefined
 
   let reports = { enabled: true, formats: ['html', 'md'] }
@@ -336,8 +345,6 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     maxConsecutiveErrors: rawBudget.maxConsecutiveErrors !== undefined ? assertPositiveInt(rawBudget.maxConsecutiveErrors, 'budget.maxConsecutiveErrors') : 3
   }
 
-  const project = raw.project !== undefined ? validateProjectName(raw.project) : undefined
-
   const config = {
     version: 1,
     campaign,
@@ -351,18 +358,63 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     baselineMode,
     admission,
     aggregateConfig,
+    ...(mutation !== undefined && { mutation }),
     ...(preflight !== undefined && { preflight }),
     ...(canary !== undefined && { canary }),
+    ...(validation !== undefined && { validation }),
+    ...(holdout !== undefined && { holdout }),
     reports,
     budget
   }
-  const { budget: _budget, ...hashableConfig } = config
+  // Exclude budget and holdout from configHash so budgets or post-search holdout verification
+  // can be supplied/updated on --resume without invalidating the search archive.
+  const { budget: _budget, holdout: _holdout, ...hashableConfig } = config
   return {
     config,
     configHash: hashObject(hashableConfig),
     configPath,
     baseDir
   }
+}
+
+function validateTasks(rawTasks, { baseDir, label = 'tasks' }) {
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0)
+    throw new Error(`Campaign config requires a non-empty ${label} array`)
+  const seenTaskIds = new Set()
+  return rawTasks.map((entry, idx) => {
+    const itemLabel = `${label}[${idx}]`
+    if (!isPlainObject(entry)) throw new Error(`Invalid ${itemLabel}: expected object`)
+    checkAllowedKeys(entry, TASK_KEYS, itemLabel)
+    const id = assertNonEmptyString(entry.id, `${itemLabel}.id`)
+    if (!ID_RE.test(id)) throw new Error(`Invalid ${itemLabel}.id "${id}": must match ${ID_RE}`)
+    if (seenTaskIds.has(id)) throw new Error(`Duplicate task id: ${id}`)
+    seenTaskIds.add(id)
+    const sessionId = assertNonEmptyString(entry.sessionId, `${itemLabel}.sessionId`)
+    const hasAt = entry.at !== undefined
+    const hasTurn = entry.turn !== undefined
+    if (hasAt === hasTurn) throw new Error(`${itemLabel} must specify exactly one of "at" or "turn"`)
+    const at = hasAt ? assertNonNegativeInt(entry.at, `${itemLabel}.at`) : undefined
+    const turn = hasTurn ? assertPositiveInt(entry.turn, `${itemLabel}.turn`) : undefined
+    const spec = resolveMaybeRelative(entry.spec, baseDir)
+    const store = entry.store !== undefined ? resolveMaybeRelative(entry.store, baseDir) : undefined
+    const maxSteps = entry.maxSteps !== undefined ? assertPositiveInt(entry.maxSteps, `${itemLabel}.maxSteps`) : undefined
+    const maxTreeSteps = entry.maxTreeSteps !== undefined ? assertPositiveInt(entry.maxTreeSteps, `${itemLabel}.maxTreeSteps`) : undefined
+    if (entry.account !== undefined && typeof entry.account !== 'boolean')
+      throw new Error(`Invalid ${itemLabel}.account: expected boolean`)
+    const targetMode = entry.targetMode !== undefined ? assertEnum(entry.targetMode, TARGET_MODES, `${itemLabel}.targetMode`) : 'root'
+    return {
+      id,
+      sessionId,
+      ...(at !== undefined && { at }),
+      ...(turn !== undefined && { turn }),
+      ...(store !== undefined && { store }),
+      spec,
+      ...(maxSteps !== undefined && { maxSteps }),
+      ...(maxTreeSteps !== undefined && { maxTreeSteps }),
+      ...(entry.account !== undefined && { account: entry.account }),
+      targetMode
+    }
+  })
 }
 
 function validateAdmission(rawAdmission, label = 'admission') {
@@ -376,22 +428,147 @@ function validateAdmission(rawAdmission, label = 'admission') {
   admission.requireAggregatePass = rawAdmission.requireAggregatePass ?? false
   if (typeof admission.requireAggregatePass !== 'boolean')
     throw new Error(`Invalid ${label}.requireAggregatePass: expected boolean`)
-  if (rawAdmission.minPassRate !== undefined) {
-    if (typeof rawAdmission.minPassRate !== 'number' || !Number.isFinite(rawAdmission.minPassRate) || rawAdmission.minPassRate < 0 || rawAdmission.minPassRate > 1)
-      throw new Error(`Invalid ${label}.minPassRate: expected finite number between 0 and 1`)
-    admission.minPassRate = rawAdmission.minPassRate
+  for (const field of ['minPassRate', 'minStrictPassRate', 'maxRegressionRate', 'maxStrictRegressionRate', 'maxInconclusiveRate', 'maxSeedPassRateDrop']) {
+    if (rawAdmission[field] !== undefined) {
+      const v = rawAdmission[field]
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1)
+        throw new Error(`Invalid ${label}.${field}: expected finite number between 0 and 1`)
+      admission[field] = v
+    }
   }
-  if (rawAdmission.maxTreeSteps !== undefined) {
-    if (typeof rawAdmission.maxTreeSteps !== 'number' || !Number.isFinite(rawAdmission.maxTreeSteps) || rawAdmission.maxTreeSteps <= 0)
-      throw new Error(`Invalid ${label}.maxTreeSteps: expected positive finite number`)
-    admission.maxTreeSteps = rawAdmission.maxTreeSteps
+  for (const field of ['maxTreeSteps', 'maxSeedTreeStepsRatio', 'maxSeedTreeOutputTokensRatio']) {
+    if (rawAdmission[field] !== undefined) {
+      const v = rawAdmission[field]
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)
+        throw new Error(`Invalid ${label}.${field}: expected positive finite number`)
+      admission[field] = v
+    }
   }
   if (rawAdmission.maxTreeOutputTokens !== undefined) {
     if (typeof rawAdmission.maxTreeOutputTokens !== 'number' || !Number.isFinite(rawAdmission.maxTreeOutputTokens) || rawAdmission.maxTreeOutputTokens < 0)
       throw new Error(`Invalid ${label}.maxTreeOutputTokens: expected non-negative finite number`)
     admission.maxTreeOutputTokens = rawAdmission.maxTreeOutputTokens
   }
+  for (const field of ['maxRegressions', 'maxEvalErrors']) {
+    if (rawAdmission[field] !== undefined) {
+      admission[field] = assertNonNegativeInt(rawAdmission[field], `${label}.${field}`)
+    }
+  }
+  for (const field of ['requireCompletePairs', 'allowZeroPass']) {
+    if (rawAdmission[field] !== undefined) {
+      if (typeof rawAdmission[field] !== 'boolean')
+        throw new Error(`Invalid ${label}.${field}: expected boolean`)
+      admission[field] = rawAdmission[field]
+    }
+  }
   return admission
+}
+
+function validateMutation(rawMutation, { baseDir }) {
+  if (!isPlainObject(rawMutation)) throw new Error('Invalid mutation: expected object')
+  checkAllowedKeys(rawMutation, MUTATION_KEYS, 'mutation')
+  if (rawMutation.allowFields !== undefined && rawMutation.frozenFields !== undefined) {
+    throw new Error('Invalid mutation: cannot specify both allowFields and frozenFields')
+  }
+  const out = { freezeEvalSpecs: rawMutation.freezeEvalSpecs ?? true }
+  if (typeof out.freezeEvalSpecs !== 'boolean') {
+    throw new Error('Invalid mutation.freezeEvalSpecs: expected boolean')
+  }
+  if (rawMutation.allowFields !== undefined) {
+    if (!Array.isArray(rawMutation.allowFields) || rawMutation.allowFields.length === 0)
+      throw new Error('Invalid mutation.allowFields: expected non-empty array')
+    out.allowFields = [...new Set(rawMutation.allowFields.map((f, i) => assertEnum(f, VARIANT_FIELDS, `mutation.allowFields[${i}]`)))]
+  }
+  if (rawMutation.frozenFields !== undefined) {
+    if (!Array.isArray(rawMutation.frozenFields) || rawMutation.frozenFields.length === 0)
+      throw new Error('Invalid mutation.frozenFields: expected non-empty array')
+    out.frozenFields = [...new Set(rawMutation.frozenFields.map((f, i) => assertEnum(f, VARIANT_FIELDS, `mutation.frozenFields[${i}]`)))]
+  }
+  for (const field of ['maxChangedFiles', 'maxChangedLines', 'maxChangedChars', 'maxTotalChars', 'maxTotalLines', 'maxSystemChars']) {
+    if (rawMutation[field] !== undefined) {
+      out[field] = assertNonNegativeInt(rawMutation[field], `mutation.${field}`)
+    }
+  }
+  for (const field of ['includeFiles', 'extraFrozenFiles']) {
+    if (rawMutation[field] !== undefined) {
+      if (!Array.isArray(rawMutation[field])) throw new Error(`Invalid mutation.${field}: expected array of paths`)
+      out[field] = rawMutation[field].map((p, i) => resolveMaybeRelative(p, baseDir))
+    }
+  }
+  return out
+}
+
+function validateValidation(rawValidation, { tasks, repeats, baseDir }) {
+  if (!isPlainObject(rawValidation)) throw new Error('Invalid validation: expected object')
+  checkAllowedKeys(rawValidation, VALIDATION_KEYS, 'validation')
+  const valTasks = validateTasks(rawValidation.tasks, { baseDir, label: 'validation.tasks' })
+  const mainIds = new Set(tasks.map(t => t.id))
+  for (const t of valTasks) {
+    if (mainIds.has(t.id)) {
+      throw new Error(`Invalid validation.tasks: task id "${t.id}" overlaps with campaign tasks`)
+    }
+  }
+  const valRepeats = rawValidation.repeats !== undefined
+    ? assertPositiveInt(rawValidation.repeats, 'validation.repeats', { min: 1, max: 20 })
+    : repeats
+  const baselineMode = rawValidation.baselineMode !== undefined
+    ? assertEnum(rawValidation.baselineMode, BASELINE_MODES, 'validation.baselineMode')
+    : 'seed'
+  const admission = validateAdmission(rawValidation.admission, 'validation.admission')
+  if (baselineMode !== 'seed') {
+    for (const k of ['maxSeedPassRateDrop', 'maxSeedTreeStepsRatio', 'maxSeedTreeOutputTokensRatio']) {
+      if (admission[k] !== undefined) {
+        throw new Error(`Invalid validation.admission.${k}: requires validation.baselineMode "seed"`)
+      }
+    }
+  }
+  const aggregateConfig = validateAggregateConfigField(rawValidation.aggregateConfig, baseDir, 'validation.aggregateConfig')
+  return {
+    tasks: valTasks,
+    repeats: valRepeats,
+    baselineMode,
+    admission,
+    aggregateConfig
+  }
+}
+
+export function validateHoldout(rawHoldout, { baseDir = process.cwd(), campaignTasks = [], validationTasks = [], project } = {}) {
+  let obj = rawHoldout
+  let effectiveBase = baseDir
+  if (typeof rawHoldout === 'string') {
+    const parsed = parseConfigInput(resolveMaybeRelative(rawHoldout, baseDir))
+    obj = parsed.raw
+    effectiveBase = parsed.baseDir
+  }
+  if (!isPlainObject(obj)) throw new Error('Invalid holdout: expected file path or object')
+  checkAllowedKeys(obj, HOLDOUT_KEYS, 'holdout')
+  if (obj.version !== undefined && obj.version !== 1) {
+    throw new Error('Holdout config version must be 1')
+  }
+  const holdoutProject = obj.project !== undefined ? validateProjectName(obj.project) : project
+  const holdoutTasks = validateTasks(obj.tasks, { baseDir: effectiveBase, label: 'holdout.tasks' })
+  const reservedIds = new Set([...campaignTasks.map(t => t.id), ...validationTasks.map(t => t.id)])
+  for (const t of holdoutTasks) {
+    if (reservedIds.has(t.id)) {
+      throw new Error(`Invalid holdout.tasks: task id "${t.id}" overlaps with campaign/validation tasks`)
+    }
+  }
+  const holdoutRepeats = obj.repeats !== undefined
+    ? assertPositiveInt(obj.repeats, 'holdout.repeats', { min: 1, max: 20 })
+    : 1
+  const admission = validateAdmission(obj.admission, 'holdout.admission')
+  const aggregateConfig = validateAggregateConfigField(obj.aggregateConfig, effectiveBase, 'holdout.aggregateConfig')
+  return {
+    ...(holdoutProject !== undefined && { project: holdoutProject }),
+    tasks: holdoutTasks,
+    repeats: holdoutRepeats,
+    admission,
+    aggregateConfig
+  }
+}
+
+export function loadHoldoutConfig(input, opts = {}) {
+  return validateHoldout(input, opts)
 }
 
 function validateAggregateConfigField(rawAgg, baseDir, label = 'aggregateConfig') {
@@ -482,6 +659,11 @@ function validateCanary(rawCanary, { tasks, repeats, baseDir }) {
   }
 
   const admission = validateAdmission(rawCanary.admission, 'canary.admission')
+  for (const k of ['maxSeedPassRateDrop', 'maxSeedTreeStepsRatio', 'maxSeedTreeOutputTokensRatio']) {
+    if (admission[k] !== undefined) {
+      throw new Error(`Invalid canary.admission.${k}: seed drift guards are not supported in partial canary screening`)
+    }
+  }
   const aggregateConfig = validateAggregateConfigField(rawCanary.aggregateConfig, baseDir, 'canary.aggregateConfig')
 
   return {
@@ -494,10 +676,11 @@ function validateCanary(rawCanary, { tasks, repeats, baseDir }) {
 
 export function maxReplayCallsPerCandidate(config) {
   const fullCalls = config.tasks.length
-  if (!config.canary) return fullCalls
-  return config.canary.repeats < config.repeats
-    ? config.canary.tasks.length + fullCalls
-    : fullCalls
+  const canaryExtra = config.canary && config.canary.repeats < config.repeats
+    ? config.canary.tasks.length
+    : 0
+  const validationCalls = config.validation ? config.validation.tasks.length : 0
+  return fullCalls + canaryExtra + validationCalls
 }
 
 export function loadCampaignConfig(input) {

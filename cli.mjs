@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { loadArchive, renderArchiveSummaryMd, writeTextAtomic } from './archive.mjs'
 import { ACTIONS, assertNonEmptyString, loadCampaignConfig } from './config.mjs'
 import { discoverProjectTargets, discoverTargets } from './discover.mjs'
-import { runCampaign } from './loop.mjs'
+import { verifyHoldout, runCampaign } from './loop.mjs'
 import { createDefaultTools } from './tools.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
@@ -14,6 +14,7 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   validate --config <FILE>
   discover (--id <SESSION_ID> [--project <NAME>] | --record <RECORD.json> | --project <NAME>) [--store <DIR>] [--strategy auto|before_delegation|task_start|before_failure|last_end] [--replay-bin <BIN>] [--replay-timeout-ms N]
   run --config <FILE> --archive <DIR> [--resume] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   status --archive <DIR>
   report --archive <DIR> [--out <FILE>]
   --json     Read one UTF-8 JSON request from stdin. See PROTOCOL.md.
@@ -24,6 +25,7 @@ const ALLOWED_KEYS_BY_ACTION = {
   validate: new Set(['action', 'config']),
   discover: new Set(['action', 'id', 'record', 'project', 'store', 'strategy', 'replayBin', 'replayTimeoutMs']),
   run: new Set(['action', 'config', 'archive', 'resume', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
   status: new Set(['action', 'archive']),
   report: new Set(['action', 'archive', 'out'])
 }
@@ -63,6 +65,8 @@ export function parseArgs(args) {
       case '--project': req.project = takeValue(rest, arg); break
       case '--strategy': req.strategy = takeValue(rest, arg); break
       case '--out': req.out = takeValue(rest, arg); break
+      case '--holdout': req.holdout = takeValue(rest, arg); break
+      case '--candidate': req.candidate = takeValue(rest, arg); break
       case '--replay-bin': req.replayBin = takeValue(rest, arg); break
       case '--eval-bin': req.evalBin = takeValue(rest, arg); break
       case '--reader-bin': req.readerBin = takeValue(rest, arg); break
@@ -115,11 +119,25 @@ export function invoke(rawInput, { tools } = {}) {
       taskCount: loaded.config.tasks.length,
       candidateCount: loaded.config.candidates.length,
       hasProposer: Boolean(loaded.config.proposer),
+      ...(loaded.config.mutation !== undefined && { hasMutationBudget: true }),
       ...(loaded.config.preflight !== undefined && { preflightCheckCount: loaded.config.preflight.checks.length }),
       ...(loaded.config.canary !== undefined && {
         canary: {
           taskCount: loaded.config.canary.tasks.length,
           repeats: loaded.config.canary.repeats
+        }
+      }),
+      ...(loaded.config.validation !== undefined && {
+        validation: {
+          taskCount: loaded.config.validation.tasks.length,
+          repeats: loaded.config.validation.repeats,
+          baselineMode: loaded.config.validation.baselineMode
+        }
+      }),
+      ...(loaded.config.holdout !== undefined && {
+        holdout: {
+          taskCount: loaded.config.holdout.tasks.length,
+          repeats: loaded.config.holdout.repeats
         }
       }),
       selectionPolicy: loaded.config.selectionPolicy,
@@ -182,6 +200,20 @@ export function invoke(rawInput, { tools } = {}) {
     }
   }
 
+  if (action === 'verify') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    if (rawInput.holdout === undefined) throw new Error('verify requires "holdout"')
+    const result = verifyHoldout(resolve(rawInput.archive), rawInput.holdout, {
+      candidateId: rawInput.candidate,
+      outPath: rawInput.out ? resolve(rawInput.out) : undefined,
+      tools: activeTools
+    })
+    return {
+      ...result,
+      action: 'verify'
+    }
+  }
+
   if (action === 'status') {
     assertNonEmptyString(rawInput.archive, 'archive')
     const { dir, state } = loadArchive(rawInput.archive)
@@ -200,6 +232,7 @@ export function invoke(rawInput, { tools } = {}) {
       frontierIds: state.frontierIds,
       budgetUsed: state.budgetUsed,
       candidateCount: state.candidates.length,
+      ...(state.holdout !== undefined && { holdout: state.holdout }),
       candidates: state.candidates
     }
   }

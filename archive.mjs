@@ -115,14 +115,63 @@ export function extractCandidateMetrics(aggregateResult, groupName) {
   if (!group || typeof group !== 'object') return null
   const b = group.binary ?? {}
   const res = group.resources ?? {}
+  const cmp = Array.isArray(aggregateResult?.comparisons)
+    ? aggregateResult.comparisons.find(c => c.name === groupName) ?? null
+    : null
+  const reg = cmp?.regression ?? null
+  const mcn = cmp?.mcnemar ?? null
+  const totalRuns = finiteOrNull(b.total)
+  const errorCount = finiteOrNull(b.error) ?? 0
+  const inconclusiveCount = finiteOrNull(b.inconclusive) ?? 0
+  const skippedCount = finiteOrNull(b.skipped) ?? 0
+  const inconclusiveRate = totalRuns !== null && totalRuns > 0
+    ? (inconclusiveCount + skippedCount) / totalRuns
+    : null
+  let regressionRate = null
+  let strictRegressionRate = null
+  let regressedCount = null
+  let nonPassFromPassCount = null
+  let fixedCount = null
+  let completePairs = null
+  if (reg && typeof reg === 'object') {
+    regressionRate = finiteOrNull(reg.regressionRate)
+    strictRegressionRate = finiteOrNull(reg.strictRegressionRate)
+    regressedCount = finiteOrNull(reg.regressedCount)
+    nonPassFromPassCount = finiteOrNull(reg.nonPassFromPassCount)
+    fixedCount = finiteOrNull(reg.fixedCount)
+    completePairs = typeof reg.completePairs === 'boolean' ? reg.completePairs : null
+  } else if (mcn && typeof mcn === 'object') {
+    const bp = finiteOrNull(mcn.bothPass)
+    const c = finiteOrNull(mcn.c)
+    const bFix = finiteOrNull(mcn.b)
+    if (bp !== null && c !== null) {
+      regressedCount = c
+      nonPassFromPassCount = c
+      regressionRate = (bp + c) > 0 ? c / (bp + c) : null
+    }
+    if (bFix !== null) fixedCount = bFix
+  }
   return {
     taskCount: finiteOrNull(group.taskCount),
     repeatCount: finiteOrNull(group.repeatCount),
+    totalRuns,
+    passRuns: finiteOrNull(b.pass),
+    failRuns: finiteOrNull(b.fail),
+    errorCount,
+    inconclusiveCount,
+    skippedCount,
+    inconclusiveRate,
     passRate: finiteOrNull(b.passRate),
     strictPassRate: finiteOrNull(b.strictPassRate),
     flaky: typeof b.flaky === 'boolean' ? b.flaky : null,
     wilson95Low: finiteOrNull(b.wilson95?.low),
     wilson95High: finiteOrNull(b.wilson95?.high),
+    regressionRate,
+    strictRegressionRate,
+    regressedCount,
+    nonPassFromPassCount,
+    fixedCount,
+    completePairs,
     score: finiteOrNull(group.scores?.['verdict.score']?.mean),
     steps: finiteOrNull(res['steps']?.mean),
     outputTokens: finiteOrNull(res['usage.outputTokens']?.mean),
@@ -197,6 +246,12 @@ function compareByRankDesc(a, b) {
   for (let i = 0; i < ra.length; i++) {
     if (ra[i] !== rb[i]) return rb[i] - ra[i]
   }
+  const ac = finiteOrNull(a.complexity?.totalChars)
+  const bc = finiteOrNull(b.complexity?.totalChars)
+  if (ac !== null && bc !== null && ac !== bc) return ac - bc
+  const al = finiteOrNull(a.complexity?.totalLines)
+  const bl = finiteOrNull(b.complexity?.totalLines)
+  if (al !== null && bl !== null && al !== bl) return al - bl
   return a.id.localeCompare(b.id)
 }
 
@@ -256,6 +311,14 @@ export function canaryTaskDir(archiveDir, candidateId, taskId) {
   return join(candidateDir(archiveDir, candidateId), 'canary', 'tasks', taskId)
 }
 
+export function validationTaskDir(archiveDir, candidateId, taskId) {
+  return join(candidateDir(archiveDir, candidateId), 'validation', 'tasks', taskId)
+}
+
+export function holdoutTaskDir(archiveDir, candidateId, taskId) {
+  return join(archiveDir, 'holdout', candidateId, 'tasks', taskId)
+}
+
 export function taskWorktreesDir(archiveDir, candidateId, taskId) {
   const hash = createHash('sha256').update(JSON.stringify([candidateId, taskId])).digest('hex').slice(0, 12)
   return join(archiveDir, 'wt', hash)
@@ -263,6 +326,11 @@ export function taskWorktreesDir(archiveDir, candidateId, taskId) {
 
 export function canaryWorktreesDir(archiveDir, candidateId, taskId) {
   const hash = createHash('sha256').update(JSON.stringify([candidateId, 'canary', taskId])).digest('hex').slice(0, 12)
+  return join(archiveDir, 'wt', hash)
+}
+
+export function stageWorktreesDir(archiveDir, stage, candidateId, taskId) {
+  const hash = createHash('sha256').update(JSON.stringify([candidateId, stage, taskId])).digest('hex').slice(0, 12)
   return join(archiveDir, 'wt', hash)
 }
 
@@ -306,6 +374,18 @@ export function renderArchiveSummaryMd(state) {
     const stageCell = hasStages ? ` ${fmtCell(c.stage ?? '—')} |` : ''
     lines.push(
       `| ${fmtCell(c.id)} | ${fmtCell(c.parentId ?? '—')} | ${fmtCell(c.round)} | ${fmtCell(c.status)} |${stageCell} ${frontierSet.has(c.id) ? 'yes' : 'no'} | ${fmtRate(m?.passRate)} | ${fmtCell(m?.score)} | ${fmtCell(m?.treeSteps)} | ${fmtCell(m?.treeOutputTokens)} | ${fmtCell(m?.subagentCount)} | ${fmtCell(c.reason ?? '—')} |`
+    )
+  }
+  if (state.holdout && typeof state.holdout === 'object') {
+    const h = state.holdout
+    const hm = h.metrics ?? {}
+    lines.push(
+      '',
+      '## Holdout Verification',
+      '',
+      '| Candidate | Status | Baseline | Pass Rate | Strict Rate | Regression | Reason |',
+      '| --- | --- | --- | --- | --- | --- | --- |',
+      `| ${fmtCell(h.candidateId)} | ${fmtCell(h.status)} | ${fmtCell(h.baselineId ?? 'seed (fresh)')} | ${fmtRate(hm.passRate)} | ${fmtRate(hm.strictPassRate)} | ${fmtRate(hm.regressionRate)} | ${fmtCell(h.reason ?? '—')} |`
     )
   }
   const withReports = state.candidates.filter(c => c.reports && Object.keys(c.reports).length > 0)

@@ -14,12 +14,21 @@ export {
   VARIANT_FIELDS,
   hashObject,
   loadCampaignConfig,
+  loadHoldoutConfig,
   maxReplayCallsPerCandidate,
   validateCampaignConfig,
   validateCandidateName,
+  validateHoldout,
   validateProjectName,
   validateVariant
 } from './config.mjs'
+export {
+  buildEvalFreezeManifest,
+  countLineAndCharDiff,
+  evaluateMutationBudget,
+  materializeHarnessSnapshot,
+  verifyEvalFreeze
+} from './harness.mjs'
 export { createDefaultTools, resolveToolBins, runEvalJson, runPreflightCheck, runProposer, runReader, runReplayJson } from './tools.mjs'
 export {
   compareParetoPair,
@@ -32,4 +41,4 @@ export {
   selectParent
 } from './archive.mjs'
 export { DISCOVER_STRATEGIES, discoverProjectTargets, discoverTargets } from './discover.mjs'
-export { admitCandidate, runCampaign } from './loop.mjs'
+export { admitCandidate, runCampaign, verifyHoldout } from './loop.mjs'

@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- Immutable per-candidate harness snapshots (`candidates/<id>/harness/` with `manifest.json`, inline `.md` files, and `files/` recursively copying Cordis patch files plus transitively referenced `.yml`/`.yaml`/`.json`/`.mjs`/`.js`/`.cjs` plugins/configs and `includeFiles`), inheriting parent snapshots when `variantDelta.patch` is omitted and adding Occam `complexity` (`totalChars`, `totalLines`) tie-breaking in `selectBestCandidate` (`harness.mjs`, `archive.mjs`, `loop.mjs`).
+- Structural `mutation` trust region (`allowFields` / `frozenFields`, `maxChangedFiles`, `maxChangedLines`, `maxChangedChars`, `maxTotalChars`, `maxTotalLines`, `maxSystemChars`, `includeFiles`, `extraFrozenFiles`, `freezeEvalSpecs`) comparing immutable parent/candidate snapshots so rewriting plugins behind an unchanged YAML patch still trips the mutation budget (`stage: "mutation"`, 0 replay calls).
+- Deep `freezeEvalSpecs` anti-tampering manifest (`state.evalFreeze`) hashing search/validation/holdout specs, `aggregateConfig` files, `command` overlays, `command`/`external` scripts with transitive JS/YAML/JSON deps, and `extraFrozenFiles`, halting immediately with `eval_freeze_violation`, `status: "error"`, and `stopReason: "eval_tampered"` on modification or deletion.
+- Extended `admitCandidate` evaluation integrity, paired regression, zero-pass, and cached seed-drift gates (`maxEvalErrors` default `0`, `allowZeroPass` default `false`, `requireCompletePairs`, `maxInconclusiveRate`, `minStrictPassRate`, `maxRegressions`, `maxRegressionRate`, `maxStrictRegressionRate`, `maxSeedPassRateDrop`, `maxSeedTreeStepsRatio`, `maxSeedTreeOutputTokensRatio`) with `errorCount` checked before pass-rate/mode verdicts so operational errors never masquerade as admissions.
+- Optional in-loop `validation` stage (`stage: "validation"`) running after L2 `admitted` and feeding strictly sanitized aggregate metrics (no task IDs, session IDs, or raw `explain` text) into `proposer-input.json`.
+- Post-search independent `holdout` verification (inline or external YAML/JSON path, excluded from `configHash` alongside `budget`, reserving `holdout.tasks.length` from `budget.maxReplayCalls`) paired against a **Fresh Seed** baseline in Phase 3 (idempotent on `--resume` for the same non-error candidate) and via the new standalone `dsh-orchestrator verify` CLI action, recording `holdout/<id>/verification.json`, `state.holdout`, `status` output, and `## Holdout Verification` in `summary.md` without modifying `frontierIds` or `bestCandidateId`.
+
+### Fixed
+- Preserved same-drive directory layout in `computeCommonAncestor` when `mutation.includeFiles` contains a path on a different Windows drive, and removed `configPath` from `validateHoldout` return objects so `loadHoldoutConfig(config.holdout)` is idempotent.
+
 ## [0.2.2] - 2026-12-23
 
 ### Added
