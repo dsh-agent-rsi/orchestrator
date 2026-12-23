@@ -80,8 +80,10 @@ Validate the campaign, discover replayable multi-agent nodes, run (or resume) th
 ```bash
 dsh-orchestrator validate --config campaign.yaml
 dsh-orchestrator discover --record recorded.json --strategy auto
+dsh-orchestrator discover --project bench-a --strategy auto
 dsh-orchestrator run --config campaign.yaml --archive ./archive
 dsh-orchestrator run --config campaign.yaml --archive ./archive --resume
+dsh-orchestrator verify --config holdout.yaml --archive ./archive
 dsh-orchestrator status --archive ./archive
 dsh-orchestrator report --archive ./archive
 ```
@@ -90,24 +92,30 @@ dsh-orchestrator report --archive ./archive
 
 | Action | Purpose |
 | --- | --- |
-| `validate` | Validate `campaign.yaml`/JSON and emit a deterministic SHA-256 `configHash` (excluding `budget`, so caps can be raised on `--resume`). |
-| `discover` | Recommend a root checkpoint via `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end` (default `auto`: `before_delegation` → `task_start` → `last_end`, returning `root.selectedStrategy` & `root.candidates`), and join `dsh-replay inspect --tree` with `subagentCheckpoints` to surface isolated subagent targets plus `accountingComplete` and `concurrentWriters` warnings. |
-| `run` | Execute static `candidates[]` batches and optional iterative external `proposer` loops with atomic archive writes, Reader report generation, and `--resume` support. |
-| `status` | Read `state.json` and return campaign progress, Pareto frontier IDs, and candidate summaries. |
+| `validate` | Validate `campaign.yaml`/JSON (including `project`, `preflight`, `canary`, `mutation`, `validation`, `holdout`, and cross-split `(project, store, sessionId, at\|turn)` identity isolation) and emit a deterministic SHA-256 `configHash` (excluding `budget` and `holdout`). |
+| `discover` | Recommend a root checkpoint via `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end` (default `auto`: `before_delegation` → `task_start` → `last_end`), either for one `--record` or in batch via `--project <NAME>`, and join `dsh-replay inspect --tree` with `subagentCheckpoints` plus `accountingComplete` and `concurrentWriters` warnings. |
+| `run` | Execute static `candidates[]` batches or iterative external `proposer` loops through immutable harness snapshots, `mutation` trust region checks, L0 `preflight`, L1 `canary`, L2 full search, sanitized L3 `validation`, and optional post-search Fresh-Seed `holdout` verification with `--resume` support. |
+| `verify` | Run standalone Fresh-Seed `holdout` verification against an existing archive (`verification.json` / `holdoutHash`) without reopening search or leaking holdout task details. |
+| `status` | Read `state.json` and return campaign progress, Pareto frontier IDs, and candidate summaries (`internalError` is stripped by default unless `--include-internal-errors` / `--debug` is passed). |
 | `report` | Render `summary.md` from archive state (optionally writing to `--out <FILE>`). |
 
-## Admission, selection & archive
+## Trust region, tiered screening & archive
 
-- **Admission modes**: `pass`, `improve_or_maintain`, and `pareto_non_dominated`, with optional `requireAggregatePass`, `minPassRate`, `maxTreeSteps`, and `maxTreeOutputTokens` caps. Missing/`null` metrics yield `inconclusive` and never falsely dominate.
+- **Project scoping (`v0.2.1+`)**: Campaign-level `project` tags flow through `replay`, `eval`, and `reader`, and `discover --project <NAME>` scans recorded sessions in batch.
+- **Tiered L0 / L1 screening (`v0.2.2+`)**: Zero-replay L0 `preflight` checks filter invalid or pure-refactor candidates before spending model calls; L1 `canary` runs fast-fail screening on a small task subset before full L2 search.
+- **Immutable harness snapshots & `mutation` trust region (`v0.3.0`–`v0.3.2`)**: Each candidate is materialized under `candidates/<id>/harness/` (copying Cordis patches plus transitively referenced `.yml`/`.yaml`/`.json`/`.mjs`/`.js`/`.cjs` deps and `includeFiles`), verified via SHA-256 before/after every task Replay (halting with `harness_tampered` on mismatch), and bounded by `mutation` (`allowFields`/`frozenFields`, `maxChangedFiles`, `maxChangedLines`, `maxChangedChars`, `maxTotalChars`, `maxTotalLines`, `maxSystemChars`, `extraFrozenFiles`). Equal candidates tie-break by Occam `complexity` (`totalChars`, `totalLines`).
+- **Anti-tampering & dataset isolation (`v0.3.0`–`v0.3.2`)**: `freezeEvalSpecs` hashes search/validation specs, `aggregateConfig`, `command` overlays/scripts, transitive deps, and `extraFrozenFiles` (`eval_tampered` on change); cross-split duplicate `(project, store, sessionId, at|turn)` checkpoints — including mixing `at` and `turn` on the same session — are rejected.
+- **Admission integrity, regression & seed-drift gates**: Supports `pass`, `improve_or_maintain`, and `pareto_non_dominated` plus `requireAggregatePass`, `minPassRate`, `maxEvalErrors` (default `0`), `allowZeroPass` (default `false`), `requireCompletePairs`, `maxInconclusiveRate`, `minStrictPassRate`, `maxRegressions`, `maxRegressionRate`, `maxStrictRegressionRate`, `maxTreeSteps`, `maxTreeOutputTokens`, and cached seed-drift bounds (`maxSeedPassRateDrop`, `maxSeedTreeStepsRatio`, `maxSeedTreeOutputTokensRatio`). Missing/`null` metrics yield `inconclusive` and never falsely dominate.
+- **Validation & Fresh-Seed holdout**: Optional in-loop `validation` feeds strictly sanitized aggregate metrics to `proposer-input.json` (exception `internalError` stays archive-internal and hidden from `run`/`status` unless `--include-internal-errors` / `--debug` is set). Post-search `holdout` (and standalone `verify`) compares against a freshly sampled seed baseline, tracks `holdoutHash` for safe `--resume` invalidation, and marks exhausted-budget reruns as `unverified`.
 - **Parent selection policies**: `best`, `pareto`, `latest_admitted`, and `explore_ucb`.
-- **Filesystem archive**: atomic `state.json`, append-only `events.jsonl`, per-candidate artifacts (`replay-compare.json`, `eval-compare.json`, `eval-aggregate.json`, `reports/*.html|md`), per-round proposer logs, and `summary.md`. Reader failures record `reportError` without discarding admission verdicts.
+- **Filesystem archive**: Atomic `state.json`, append-only `events.jsonl`, per-candidate `harness/` snapshots, `replay-compare.json`, `eval-compare.json`, `eval-aggregate.json`, `reports/*.html|md`, per-round proposer logs, `verification.json`, and `summary.md`. Reader failures record `reportError` without discarding admission verdicts.
 - **CLI resolution order** (`replay` / `eval` / `reader`):
   1. Explicit flag (`--replay-bin`, `--eval-bin`, `--reader-bin`)
   2. Environment variable (`DSH_REPLAY_BIN`, `DSH_EVAL_BIN`, `DSH_READER_BIN`)
   3. Sibling repo checkout (`../replay/cli.mjs`, `../eval/cli.mjs`, `../reader/bin/cli.mjs`)
   4. Executable on `PATH` (`dsh-replay`, `dsh-eval`, `dsh-reader`)
 
-See the full [JSON v1 & campaign config contract](PROTOCOL.md) (or [中文协议](PROTOCOL.zh-CN.md)).
+See the full [JSON v1 & campaign config contract](PROTOCOL.md) (or [中文协议](PROTOCOL.zh-CN.md)), including the recommended strict autonomous RSI preset.
 
 ## Test from source
 

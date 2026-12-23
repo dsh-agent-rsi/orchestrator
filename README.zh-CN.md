@@ -80,8 +80,10 @@ budget:
 ```bash
 dsh-orchestrator validate --config campaign.yaml
 dsh-orchestrator discover --record recorded.json --strategy auto
+dsh-orchestrator discover --project bench-a --strategy auto
 dsh-orchestrator run --config campaign.yaml --archive ./archive
 dsh-orchestrator run --config campaign.yaml --archive ./archive --resume
+dsh-orchestrator verify --config holdout.yaml --archive ./archive
 dsh-orchestrator status --archive ./archive
 dsh-orchestrator report --archive ./archive
 ```
@@ -90,24 +92,30 @@ dsh-orchestrator report --archive ./archive
 
 | 动作 | 用途 |
 | --- | --- |
-| `validate` | 校验 `campaign.yaml`/JSON 并返回确定性 SHA-256 `configHash`（排除 `budget`，方便 `--resume` 时扩充预算）。 |
-| `discover` | 支持 `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end`（默认 `auto`：`before_delegation` → `task_start` → `last_end`，返回 `root.selectedStrategy` 与 `root.candidates`）；并结合 `dsh-replay inspect --tree` 与 `subagentCheckpoints` 识别子代理隔离重放目标、标注 `accountingComplete` 与 `concurrentWriters` 风险。 |
-| `run` | 执行静态候选批次（`candidates[]`）与外部 `proposer` 多轮迭代搜索，内置原子写归档、Reader 报告生成与 `--resume` 断点续跑。 |
-| `status` | 读取 `state.json`，返回活动进度、Pareto 前沿 ID 与候选摘要。 |
+| `validate` | 校验 `campaign.yaml`/JSON（含 `project`、`preflight`、`canary`、`mutation`、`validation`、`holdout` 及跨数据集 `(project, store, sessionId, at\|turn)` 身份隔离）并返回确定性 SHA-256 `configHash`（排除 `budget` 与 `holdout`）。 |
+| `discover` | 支持 `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end`（默认 `auto`：`before_delegation` → `task_start` → `last_end`），支持单条 `--record` 或批量 `--project <NAME>`；并结合 `dsh-replay inspect --tree` 与 `subagentCheckpoints` 识别子代理隔离重放目标及 `accountingComplete` / `concurrentWriters` 风险。 |
+| `run` | 按不可变 Harness 快照、`mutation` 信赖域、L0 `preflight`、L1 `canary`、L2 全量搜索、脱敏 L3 `validation` 及可选 Fresh-Seed `holdout` 验收执行静态候选或外部 `proposer` 循环，支持 `--resume` 断点续跑。 |
+| `verify` | 对既有 Archive 独立执行 Fresh-Seed `holdout` 验收（`verification.json` / `holdoutHash`），不重开搜索也不泄露留出集任务细节。 |
+| `status` | 读取 `state.json`，返回活动进度、Pareto 前沿 ID 与候选摘要（默认过滤 `internalError`，显式传 `--include-internal-errors` / `--debug` 才输出）。 |
 | `report` | 从归档状态渲染 `summary.md`（支持 `--out <FILE>` 指定输出路径）。 |
 
-## 准入、选择与归档
+## 信赖域、分层筛选与归档
 
-- **准入模式**：支持 `pass`、`improve_or_maintain`、`pareto_non_dominated`，以及可选的 `requireAggregatePass`、`minPassRate`、`maxTreeSteps`、`maxTreeOutputTokens` 上限；缺失/`null` 指标一律返回 `inconclusive`，绝不当作 `0` 或虚假支配。
+- **项目作用域（`v0.2.1+`）**：campaign 级 `project` 标签贯通 `replay`、`eval` 与 `reader`，并支持 `discover --project <NAME>` 批量发现切点。
+- **L0 / L1 分层预筛（`v0.2.2+`）**：零回放成本的 L0 `preflight` 在调用模型前拦截无效或纯重构候选；L1 `canary` 在少量代表性任务上执行快速失败预筛，通过后再进入全量 L2。
+- **不可变 Harness 快照与 `mutation` 信赖域（`v0.3.0`–`v0.3.2`）**：每个候选在 `candidates/<id>/harness/` 下物化不可变快照（递归复制 Cordis patch 及其引用的 `.yml`/`.yaml`/`.json`/`.mjs`/`.js`/`.cjs` 依赖和 `includeFiles`），每次任务 Replay 前后均执行 SHA-256 复验（篡改即以 `harness_tampered` 终止），并受 `mutation`（`allowFields`/`frozenFields`、`maxChangedFiles`、`maxChangedLines`、`maxChangedChars`、`maxTotalChars`、`maxTotalLines`、`maxSystemChars`、`extraFrozenFiles`）约束；同等候选按奥卡姆 `complexity`（`totalChars`、`totalLines`）平局裁决。
+- **防篡改冻结与数据集隔离（`v0.3.0`–`v0.3.2`）**：`freezeEvalSpecs` 对 search/validation 评测规范、`aggregateConfig`、`command` overlay/脚本、传递依赖及 `extraFrozenFiles` 建立哈希清单（变更即 `eval_tampered`）；严格拦截跨数据集重复的 `(project, store, sessionId, at|turn)` 切点（含同会话混用 `at` 与 `turn`）。
+- **完整性、退化率与 Seed 漂移准入门禁**：支持 `pass`、`improve_or_maintain`、`pareto_non_dominated`，以及 `requireAggregatePass`、`minPassRate`、`maxEvalErrors`（默认 `0`）、`allowZeroPass`（默认 `false`）、`requireCompletePairs`、`maxInconclusiveRate`、`minStrictPassRate`、`maxRegressions`、`maxRegressionRate`、`maxStrictRegressionRate`、`maxTreeSteps`、`maxTreeOutputTokens` 与缓存 Seed 漂移护栏（`maxSeedPassRateDrop`、`maxSeedTreeStepsRatio`、`maxSeedTreeOutputTokensRatio`）。缺失/`null` 指标一律判定为 `inconclusive`，绝不当作 `0` 或虚假支配。
+- **Validation 与 Fresh-Seed Holdout**：可选环内 `validation` 仅向 `proposer-input.json` 提供脱敏聚合指标（异常 `internalError` 仅保留在 Archive 内部，`run`/`status` 默认隐藏，仅 `--include-internal-errors` / `--debug` 展示）。搜索结束后的 `holdout`（及独立 `verify`）使用重新采样的 Seed 基线配对验收，通过 `holdoutHash` 精确控制 `--resume` 复用并在预算耗尽时标记为 `unverified`。
 - **父节点选择策略**：`best`、`pareto`、`latest_admitted`、`explore_ucb`。
-- **文件系统 Archive**：原子写 `state.json`、只追加 `events.jsonl`、按候选归档 `replay-compare.json` / `eval-compare.json` / `eval-aggregate.json` / `reports/*.html|md`、每轮 proposer 输入输出及 `summary.md`。Reader 失败会记录 `reportError`，不会丢弃准入结论。
+- **文件系统 Archive**：原子写 `state.json`、只追加 `events.jsonl`、按候选保存 `harness/` 快照、`replay-compare.json` / `eval-compare.json` / `eval-aggregate.json` / `reports/*.html|md`、每轮 proposer 输入输出、`verification.json` 与 `summary.md`。Reader 失败会记录 `reportError`，不会丢弃准入结论。
 - **工具解析顺序**（`replay` / `eval` / `reader`）：
   1. 显式参数（`--replay-bin`、`--eval-bin`、`--reader-bin`）
   2. 环境变量（`DSH_REPLAY_BIN`、`DSH_EVAL_BIN`、`DSH_READER_BIN`）
   3. 同级目录源码（`../replay/cli.mjs`、`../eval/cli.mjs`、`../reader/bin/cli.mjs`）
   4. `PATH` 中的可执行文件（`dsh-replay`、`dsh-eval`、`dsh-reader`）
 
-完整协议见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)（英文版：[PROTOCOL.md](PROTOCOL.md)）。
+完整协议见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)（英文版：[PROTOCOL.md](PROTOCOL.md)），其中包含官方推荐的严格自主 RSI 配置预设。
 
 ## 本地测试
 
