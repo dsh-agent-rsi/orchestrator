@@ -41,7 +41,7 @@ Unknown keys are rejected.
 - Convenience env vars set per check (overridable by `check.env`): `DSH_RSI_PREFLIGHT_INPUT`, `DSH_RSI_CAMPAIGN`, `DSH_RSI_CANDIDATE_ID`, `DSH_RSI_CHECK_NAME`, `DSH_RSI_CANDIDATE_DIR`, `DSH_RSI_BASE_DIR`, `DSH_RSI_ARCHIVE_DIR`, optional `DSH_RSI_PROJECT`, and optional `DSH_RSI_VARIANT_PATCH` (removed from child env when unset).
 - **Fail vs. Error**:
   - `fail` (terminal candidate rejection, `stage: "preflight"`, `consecutiveErrors = 0`, 0 `replayCalls`): non-zero exit in `exit_code` mode, `status: "fail"` in `json` mode, or `timeoutMs` expiration (catches ReDoS / infinite loops).
-  - `error` (operational failure, `consecutiveErrors += 1`; static candidates retry automatically on `--resume`): spawn failures (`ENOENT`/`EACCES`), signal kills (`status === null`), shell execution errors (`126`/`127` on POSIX, `9009` on Windows), malformed JSON or invalid status in `json` mode, or non-zero exit with `status: "pass"`.
+  - `error` (operational failure, `consecutiveErrors += 1`; static candidates retry automatically on `--resume`): spawn failures (`ENOENT`/`EACCES`), signal kills (`status === null`), shell execution errors (`126`/`127` on POSIX, `9009` or `cmd.exe` not-recognized exit `1` on Windows), malformed JSON or invalid status in `json` mode, or non-zero exit with `status: "pass"`.
   - When `failFast: false`, `fail` dominates `error`. Optional `json` `metrics` retains finite primitive values only.
 
 ## External Proposer Contract

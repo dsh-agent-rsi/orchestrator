@@ -244,6 +244,15 @@ const PREFLIGHT_REASON_LIMIT = 500
 const PREFLIGHT_METRICS_MAX_KEYS = 32
 const PREFLIGHT_METRIC_STR_LIMIT = 256
 const PREFLIGHT_JSON_STATUSES = new Set(['pass', 'fail', 'error'])
+const WIN32_CMD_NOT_FOUND_RE = /'[^'\r\n]+' (?:is not recognized as an internal or external command|不是内部或外部命令|不是內部或外部命令|は、内部コマンドまたは外部コマンド)/i
+
+export function isShellExecErrorStatus(status, stderr = '', platform = process.platform) {
+  if (platform === 'win32') {
+    if (status === 9009) return true
+    return status === 1 && WIN32_CMD_NOT_FOUND_RE.test(String(stderr))
+  }
+  return status === 126 || status === 127
+}
 
 function truncateOutput(text, limit = PREFLIGHT_OUTPUT_LIMIT) {
   const s = String(text ?? '')
@@ -387,10 +396,7 @@ export function runPreflightCheck(context, checkCfg, opts = {}) {
   }
 
   if (isShell) {
-    const isShellExecError = platform === 'win32'
-      ? res.status === 9009
-      : (res.status === 126 || res.status === 127)
-    if (isShellExecError) {
+    if (isShellExecErrorStatus(res.status, res.stderr, platform)) {
       return {
         name,
         status: 'error',

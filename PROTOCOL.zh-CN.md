@@ -41,7 +41,7 @@
 - 默认注入环境变量（可被 `check.env` 覆盖）：`DSH_RSI_PREFLIGHT_INPUT`、`DSH_RSI_CAMPAIGN`、`DSH_RSI_CANDIDATE_ID`、`DSH_RSI_CHECK_NAME`、`DSH_RSI_CANDIDATE_DIR`、`DSH_RSI_BASE_DIR`、`DSH_RSI_ARCHIVE_DIR`，以及可选的 `DSH_RSI_PROJECT`、`DSH_RSI_VARIANT_PATCH`（未设置时会从子进程环境中移除）。
 - **`fail` 与 `error` 区分**：
   - `fail`（正常淘汰，`stage: "preflight"`，`consecutiveErrors = 0`，消耗 0 次 `replayCalls`）：`exit_code` 模式非零退出、`json` 模式返回 `status: "fail"`，或触发 `timeoutMs` 超时（捕获正则回溯/解压死循环）。
-  - `error`（运行期故障，`consecutiveErrors += 1`；静态候选可在 `--resume` 时自动重试）：进程启动失败（`ENOENT`/`EACCES`）、信号终止（`status === null`）、shell 执行错误（POSIX `126`/`127`、Windows `9009`）、`json` 模式输出非法 JSON/状态，或非零退出却返回 `status: "pass"`。
+  - `error`（运行期故障，`consecutiveErrors += 1`；静态候选可在 `--resume` 时自动重试）：进程启动失败（`ENOENT`/`EACCES`）、信号终止（`status === null`）、shell 执行错误（POSIX `126`/`127`、Windows `9009` 或 `cmd.exe` 命令未识别的退出码 `1`）、`json` 模式输出非法 JSON/状态，或非零退出却返回 `status: "pass"`。
   - `failFast: false` 时 `fail` 优先于 `error`；`json` 模式的 `metrics` 仅保留有限标量值。
 
 ## 外部 Proposer 协议

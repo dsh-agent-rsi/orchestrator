@@ -22,7 +22,7 @@ import {
   runProposer,
   selectParent
 } from './index.mjs'
-import { resolveWin32Command } from './tools.mjs'
+import { isShellExecErrorStatus, resolveWin32Command } from './tools.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const cliPath = join(here, 'cli.mjs')
@@ -1540,7 +1540,7 @@ test('L0 preflight executes checks via DSH_RSI_PREFLIGHT_INPUT, separates fail v
     assert.equal(enoentRes.status, 'error')
     assert.match(enoentRes.reason, /not found/i)
 
-    // Shell command-not-found (POSIX 127 / Windows 9009) and POSIX 126 classify as error, not silent candidate fail
+    // Shell command-not-found (POSIX 127 / Windows cmd.exe exit 1 or 9009) and POSIX 126 classify as error
     const shellMissing = runPreflightCheck(hugeCtx, {
       name: 'shell-missing',
       command: 'definitely-nonexistent-shell-cmd-xyz-9999',
@@ -1548,6 +1548,16 @@ test('L0 preflight executes checks via DSH_RSI_PREFLIGHT_INPUT, separates fail v
       format: 'exit_code'
     }, { inputFile: hugeInputFile })
     assert.equal(shellMissing.status, 'error')
+    assert.equal(isShellExecErrorStatus(9009, '', 'win32'), true)
+    assert.equal(
+      isShellExecErrorStatus(1, "'missing-cmd' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n", 'win32'),
+      true
+    )
+    assert.equal(isShellExecErrorStatus(1, "'missing-cmd' 不是内部或外部命令，也不是可运行的程序", 'win32'), true)
+    assert.equal(isShellExecErrorStatus(1, 'AssertionError: regex failed', 'win32'), false)
+    assert.equal(isShellExecErrorStatus(126, '', 'linux'), true)
+    assert.equal(isShellExecErrorStatus(127, '', 'linux'), true)
+    assert.equal(isShellExecErrorStatus(1, 'AssertionError', 'linux'), false)
     if (process.platform !== 'win32') {
       const shell126 = runPreflightCheck(hugeCtx, {
         name: 'shell-126',
