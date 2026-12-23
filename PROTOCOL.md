@@ -37,16 +37,43 @@ Unknown keys are rejected.
 - `aggregateConfig`: optional file path or inline `dsh-eval aggregate` config object
 - `mutation`: optional structural trust region & eval freeze config (omitted from `configHash` when unset): `{ allowFields? | frozenFields?, maxChangedFiles?, maxChangedLines?, maxChangedChars?, maxTotalChars?, maxTotalLines?, maxSystemChars?, includeFiles?, extraFrozenFiles?, freezeEvalSpecs?: boolean (default true) }`. `allowFields` and `frozenFields` are mutually exclusive.
   - Every candidate (and `seed`) is materialized into an immutable snapshot under `candidates/<id>/harness/` (`manifest.json`, inline `.md` files, and `files/` containing the Cordis patch plus transitively referenced `.yml`/`.yaml`/`.json`/`.mjs`/`.js`/`.cjs` files and `includeFiles`). Replay executes against the snapshot path.
-  - When a candidate delta omits `patch` and `includeFiles` is empty, it inherits its parent's frozen `harness/files/` directly (immune to later edits on disk).
+  - `verifyHarnessSnapshot(candidate)` re-verifies `manifest.json`, inline `.md` files, every file's `sha256` (with path-traversal protection), `filesHash`, and `manifestHash` before parent inheritance, before Replay execution, on `--resume`, and during `validation`/`holdout`. Any mismatch or missing manifest logs `harness_snapshot_violation` and fails closed with `HARNESS_SNAPSHOT_TAMPERED` (`status: "error"`, `stopReason: "harness_tampered"`) — never falling back to live workspace paths.
+  - When a candidate delta omits `patch` and `includeFiles` is empty, it inherits its parent's verified frozen `harness/files/` directly (immune to later edits on disk).
   - Mutation budgets diff immutable parent vs. candidate snapshots (so rewriting a plugin behind an unchanged YAML patch still counts toward `changedFiles`/`changedLines`/`changedChars`).
   - `selectBestCandidate` breaks exact quality/cost rank ties in favor of lower `complexity.totalChars` then `complexity.totalLines` (Occam tie-breaker).
-  - When `freezeEvalSpecs` is enabled, `state.evalFreeze` hashes all search/validation/holdout specs, `aggregateConfig` files, `command` overlays, `command`/`external` scripts and transitive JS/YAML/JSON deps, plus `extraFrozenFiles`. Any mismatch mid-run emits `eval_freeze_violation` and stops with `status: "error"` and `stopReason: "eval_tampered"`.
+  - When `freezeEvalSpecs` is enabled, `state.evalFreeze` persistently hashes search/validation specs, `aggregateConfig` files, `command` overlays, `command`/`external` scripts and transitive JS/YAML/JSON deps, plus `extraFrozenFiles`. Active `holdout` specs are frozen in-memory per session (so operators may legitimately swap holdout before `--resume`, while mid-run tampering by a proposer still triggers `eval_freeze_violation` and stops with `status: "error"`, `stopReason: "eval_tampered"`).
 - `preflight`: optional L0 deterministic pre-gate (0 LLM tokens; omitted from `configHash` when unset): `{ failFast?: boolean (default true), checks: [{ name, command, cwd?, timeoutMs? (1..3600000, default 60000), env?, when?: "always" | "has_patch" (default "always"), format?: "exit_code" | "json" (default "exit_code") }] }` (1–32 checks). Array-form `command` (e.g., `["node", "scripts/check-patch.mjs"]`) is recommended across platforms; relative `command[0]` containing a path separator resolves against `cwd` (default: campaign `baseDir`). String commands run under `/bin/sh` (POSIX) or `cmd.exe` (Windows).
 - `canary`: optional L1 small-sample fast-fail stage (omitted from `configHash` when unset): `{ tasks?: string[], repeats?: 1..repeats (default 1), admission?, aggregateConfig? }`. Must select fewer tasks than `tasks` or fewer repeats than `repeats`. `canary.admission` uses independent defaults (`{ mode: "improve_or_maintain", requireAggregatePass: false }`) and does not implicitly inherit top-level `admission` or `aggregateConfig`. Only decisive `rejected` halts early before L2 (`admitted` and `inconclusive` promote to L2; `error` increments `consecutiveErrors`). When `canary.repeats === repeats`, promoted canary task results and worktrees are reused directly in L2 with zero duplicate replays (note: conditioning L2 on L1 success introduces optional-stopping bias proportional to K/N in exchange for replay cost savings); when `canary.repeats < repeats`, L1 runs under `canary/tasks/` and L2 runs full paired `repeats` across all tasks. Partial canary baselines never populate `seed.metrics`.
-- `validation`: optional L3 in-loop validation stage (omitted from `configHash` when unset): `{ tasks, repeats?: 1..20 (default campaign repeats), baselineMode?: "seed" | "parent" (default "seed"), admission?, aggregateConfig? }`. Task IDs must not overlap with campaign `tasks`. Runs only after L2 returns `admitted`; if validation does not return `admitted`, candidate `status` is overridden to validation's verdict (`stage: "validation"`). Proposer history receives strictly sanitized aggregate numbers (`passRate`, `strictPassRate`, `score`, `treeSteps`, `treeOutputTokens`, `regressionRate`, `strictRegressionRate`) with zero task IDs, session IDs, or raw `explain` text.
-- `holdout`: optional post-search independent verification config (inline object or external YAML/JSON path; excluded from `configHash` alongside `budget`): `{ version?: 1, project?, tasks, repeats?: 1..20 (default 1), admission?, aggregateConfig? }`. Task IDs must not overlap with campaign or validation tasks. Runs automatically in Phase 3 against a **Fresh Seed** paired baseline (never cached `seed.metrics`), never feeds back into `proposer-input.json`, `frontierIds`, or `bestCandidateId`, and is skipped on `--resume` if the same winning candidate was already verified cleanly (non-error).
+- `validation`: optional L3 in-loop validation stage (omitted from `configHash` when unset): `{ tasks, repeats?: 1..20 (default campaign repeats), baselineMode?: "seed" | "parent" (default "seed"), admission?, aggregateConfig? }`. Task IDs and task identities `(project, store, sessionId, at|turn)` must not overlap with campaign `tasks`. Runs only after L2 returns `admitted`; if validation does not return `admitted`, candidate `status` is overridden to validation's verdict (`stage: "validation"`). Proposer history receives strictly sanitized aggregate numbers (`passRate`, `strictPassRate`, `score`, `treeSteps`, `treeOutputTokens`, `regressionRate`, `strictRegressionRate`) with zero task IDs, session IDs, or raw `explain` text; validation infrastructure exceptions keep raw `err.message` in `candidate.internalError` (archive-only) and expose only `"Validation infrastructure error."` to the proposer.
+- `holdout`: optional post-search independent verification config (inline object or external YAML/JSON path; excluded from `configHash` alongside `budget`): `{ version?: 1, project?, tasks, repeats?: 1..20 (default 1), admission?, aggregateConfig? }`. Task IDs and task identities `(project, store, sessionId, at|turn)` must not overlap with campaign or validation tasks. Runs automatically in Phase 3 against a **Fresh Seed** paired baseline (never cached `seed.metrics`), never feeds back into `proposer-input.json`, `frontierIds`, or `bestCandidateId`. Every verification records a deterministic `holdoutHash` (covering holdout tasks/checkpoints, eval spec & dependency file hashes, aggregate/admission, repeats, plus candidate and seed `manifestHash`). On `--resume`, a prior holdout result is reused **only** when `candidateId`, `status` (neither `error` nor `unverified`), and `holdoutHash` all match; if holdout changed and remaining `replayCalls` budget is insufficient, `state.holdout` is overwritten with `status: "unverified"` (never retaining a stale `admitted`).
 - `reports`: `{ enabled?: boolean, formats?: ("html" | "md")[] }` (default `{ enabled: true, formats: ["html", "md"] }`)
 - `budget`: `{ maxRounds?, maxCandidates?, maxReplayCalls?, maxConsecutiveErrors? }`. Before each candidate, orchestrator reserves `maxReplayCallsPerCandidate(config)` (`tasks.length + (canary && canary.repeats < repeats ? canary.tasks.length : 0) + (validation ? validation.tasks.length : 0)`) plus `holdoutReserve` (`holdout ? holdout.tasks.length : 0`) so `budgetUsed.replayCalls` never exceeds `maxReplayCalls`.
+
+### Recommended Strict Preset (Autonomous RSI Starting Point)
+
+```yaml
+mutation:
+  allowFields: [system, patch]
+  maxChangedFiles: 3
+  maxChangedLines: 40
+  maxChangedChars: 1500
+  maxTotalChars: 30000
+  freezeEvalSpecs: true
+
+admission:
+  mode: improve_or_maintain
+  requireAggregatePass: true
+  requireCompletePairs: true
+  maxEvalErrors: 0
+  maxInconclusiveRate: 0
+  maxRegressions: 0
+  allowZeroPass: false
+  maxSeedPassRateDrop: 0.03
+  maxSeedTreeStepsRatio: 1.2
+  maxSeedTreeOutputTokensRatio: 1.2
+```
+
+Configure `validation.admission` and `holdout.admission` explicitly with comparable strict integrity thresholds.
 
 ## L0 Preflight Check Contract
 

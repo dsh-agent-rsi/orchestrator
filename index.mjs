@@ -24,10 +24,12 @@ export {
 } from './config.mjs'
 export {
   buildEvalFreezeManifest,
+  computeHoldoutHash,
   countLineAndCharDiff,
   evaluateMutationBudget,
   materializeHarnessSnapshot,
-  verifyEvalFreeze
+  verifyEvalFreeze,
+  verifyHarnessSnapshot
 } from './harness.mjs'
 export { createDefaultTools, resolveToolBins, runEvalJson, runPreflightCheck, runProposer, runReader, runReplayJson } from './tools.mjs'
 export {

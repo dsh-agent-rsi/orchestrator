@@ -2815,4 +2815,417 @@ test('regression (v0.3.0 review): baseline errorCount, seed.metrics guard, disti
   }
 })
 
+test('regression (0.3.1): holdoutHash invalidates stale holdout on --resume, marks unverified when budget exhausted, and session holdout freeze catches mid-run tampering', () => {
+  const dir = makeTempDir('dsh-orch-v031-hold-')
+  try {
+    const searchSpec = join(dir, 'search.yaml')
+    const holdSpec = join(dir, 'holdout-spec.yaml')
+    writeFileSync(searchSpec, 'version: 1\ntask: s\nevaluators: []\n')
+    writeFileSync(holdSpec, 'version: 1\ntask: h\nevaluators: []\n# rule: v1\n')
+
+    const makeCfg = maxReplayCalls => loadCampaignConfig({
+      version: 1,
+      campaign: 'hold-hash-test',
+      tasks: [{ id: 's1', sessionId: 'sess-s1', at: 0, spec: searchSpec }],
+      mutation: { freezeEvalSpecs: true },
+      holdout: { tasks: [{ id: 'h1', sessionId: 'sess-h1', at: 0, spec: holdSpec }], repeats: 1 },
+      candidates: [{ name: 'win', variant: { system: 'v1' } }],
+      reports: { enabled: false },
+      budget: { maxReplayCalls }
+    })
+
+    let holdStatus = 'pass'
+    let holdPassRate = 0.9
+    let holdCalls = 0
+    const tools = {
+      runReplayJson(req) {
+        if (req.id === 'sess-h1') holdCalls += 1
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', sessionId: req.result.parent }
+        }
+        if (req.result.sessionId === 'sess-h1') {
+          return makeFakeAggregate('win', { passRate: holdPassRate, basePassRate: 0.5, cmpStatus: holdStatus })
+        }
+        return makeFakeAggregate('win', { passRate: 1, basePassRate: 0.5 })
+      },
+      runReader() {}
+    }
+
+    const arch = join(dir, 'archive')
+    // Run 1: admitted under rule v1 (2 replay calls total: 1 search + 1 holdout)
+    const r1 = runCampaign(makeCfg(3), { archiveDir: arch, tools })
+    assert.equal(r1.status, 'completed')
+    assert.equal(r1.holdout.status, 'admitted')
+    assert.ok(r1.holdout.holdoutHash)
+    assert.equal(holdCalls, 1)
+    const hashV1 = r1.holdout.holdoutHash
+
+    // Resume without changes -> reuses cached holdout (0 extra replay calls)
+    const rSame = runCampaign(makeCfg(3), { archiveDir: arch, resume: true, tools })
+    assert.equal(holdCalls, 1)
+    assert.equal(rSame.holdout.holdoutHash, hashV1)
+    assert.equal(rSame.holdout.status, 'admitted')
+
+    // Modify holdout spec (rule v2) -> --resume MUST re-verify (not reuse stale admitted!)
+    writeFileSync(holdSpec, 'version: 1\ntask: h\nevaluators: []\n# rule: v2\n')
+    holdStatus = 'fail'
+    holdPassRate = 0.1
+    const r2 = runCampaign(makeCfg(3), { archiveDir: arch, resume: true, tools })
+    assert.equal(holdCalls, 2)
+    assert.equal(r2.holdout.status, 'rejected')
+    assert.notEqual(r2.holdout.holdoutHash, hashV1)
+
+    // Modify holdout spec again (rule v3) with exhausted budget (3/3 used) -> MUST mark unverified
+    writeFileSync(holdSpec, 'version: 1\ntask: h\nevaluators: []\n# rule: v3\n')
+    const r3 = runCampaign(makeCfg(3), { archiveDir: arch, resume: true, tools })
+    assert.equal(holdCalls, 2)
+    assert.equal(r3.holdout.status, 'unverified')
+    assert.equal(r3.budgetUsed.replayCalls, 3)
+    const events = readFileSync(join(arch, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(events.some(e => e.event === 'holdout_unverified'))
+
+    // Session holdout freeze: mid-run tampering by proposer MUST stop campaign with eval_tampered
+    const tamperCfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'hold-tamper-midrun',
+      tasks: [{ id: 's1', sessionId: 'sess-s1', at: 0, spec: searchSpec }],
+      mutation: { freezeEvalSpecs: true },
+      holdout: { tasks: [{ id: 'h1', sessionId: 'sess-h1', at: 0, spec: holdSpec }], repeats: 1 },
+      proposer: { command: [process.execPath, '-e', 'console.log("{}")'] },
+      reports: { enabled: false },
+      budget: { maxRounds: 1, maxCandidates: 3, maxReplayCalls: 10 }
+    })
+    const tamperRes = runCampaign(tamperCfg, {
+      archiveDir: join(dir, 'arch-tamper'),
+      tools: {
+        ...tools,
+        runProposer() {
+          writeFileSync(holdSpec, 'version: 1\ntask: h\nevaluators: []\n# TAMPERED MID-RUN\n')
+          return { proposals: [{ name: 'c1', variant: { system: 'x' } }] }
+        }
+      }
+    })
+    assert.equal(tamperRes.status, 'error')
+    assert.equal(tamperRes.stopReason, 'eval_tampered')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (0.3.1): verifyHarnessSnapshot detects tampered plugin and missing manifest across holdout, resume, and inheritance', async () => {
+  const { materializeHarnessSnapshot, verifyHarnessSnapshot } = await import('./harness.mjs')
+  const dir = makeTempDir('dsh-orch-v031-snap-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    const pluginPath = join(dir, 'plugin.mjs')
+    const patchPath = join(dir, 'patch.yml')
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n')
+    writeFileSync(pluginPath, 'export const TAG = "v1"\n')
+    writeFileSync(patchPath, '- insert:\n    - id: p\n      name: ./plugin.mjs\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'snap-verify-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      seedVariant: { patch: patchPath, system: 'base' },
+      mutation: { freezeEvalSpecs: false },
+      candidates: [{ name: 'tagged', variant: { system: 'base v2' } }],
+      reports: { enabled: false }
+    })
+
+    let replayCount = 0
+    const tools = {
+      runReplayJson(req) {
+        replayCount += 1
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('tagged', { passRate: 1, basePassRate: 0.5 }),
+      runReader() {}
+    }
+
+    const arch = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir: arch, tools })
+    assert.equal(res.status, 'completed')
+    const tagged = res.candidates.find(c => c.id === 'tagged')
+    const manifest = verifyHarnessSnapshot(tagged)
+    const pluginEntry = manifest.files.find(f => f.logicalPath.endsWith('plugin.mjs'))
+    const snapPluginPath = join(tagged.harness.dir, pluginEntry.snapshotRelPath)
+    const origSnapContent = readFileSync(snapPluginPath, 'utf8')
+
+    // Tamper frozen plugin file (keep manifest.json unchanged)
+    writeFileSync(snapPluginPath, 'export const TAG = "v2-tampered"\n')
+    const beforeVerifyReplays = replayCount
+
+    // 1. verifyHoldout fails closed with 0 replay calls and logs harness_snapshot_violation
+    assert.throws(
+      () => verifyHoldout(arch, { tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: specPath }] }, { candidateId: 'tagged', tools }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+    assert.equal(replayCount, beforeVerifyReplays)
+
+    // 2. runCampaign --resume fails closed
+    assert.throws(
+      () => runCampaign(loaded, { archiveDir: arch, resume: true, tools }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+
+    // 3. Inheriting from a tampered parent snapshot fails closed
+    assert.throws(
+      () => materializeHarnessSnapshot({
+        archiveDir: arch,
+        baseDir: dir,
+        candidateId: 'child-of-tampered',
+        parentId: 'tagged',
+        variant: { patch: patchPath, system: 'base v3' },
+        variantDelta: { system: 'base v3' },
+        parentCandidate: tagged
+      }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+
+    const events = readFileSync(join(arch, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(events.some(e => e.event === 'harness_snapshot_violation'))
+
+    // 4. Restore file, delete manifest.json -> verifyHoldout MUST fail closed (no silent fallback to live patchPath)
+    writeFileSync(snapPluginPath, origSnapContent)
+    rmSync(tagged.harness.manifestPath)
+    assert.throws(
+      () => verifyHoldout(arch, { tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: specPath }] }, { candidateId: 'tagged', tools }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+    assert.equal(replayCount, beforeVerifyReplays)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (0.3.1): validation stage exceptions do not leak sessionId to proposer-input.json', () => {
+  const dir = makeTempDir('dsh-orch-v031-valerr-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'val-err-sanitize',
+      tasks: [{ id: 't1', sessionId: 'search-s1', at: 0, spec: specPath }],
+      validation: {
+        tasks: [{ id: 'v1', sessionId: 'val-private-session-300', at: 0, spec: specPath }],
+        repeats: 1
+      },
+      candidates: [{ name: 'c1', variant: { system: 'opt' } }],
+      proposer: { command: [process.execPath, '-e', 'console.log("{}")'] },
+      reports: { enabled: false },
+      budget: { maxRounds: 1, maxCandidates: 5, maxReplayCalls: 10, maxConsecutiveErrors: 5 }
+    })
+
+    let capturedInput = null
+    const arch = join(dir, 'archive')
+    const res = runCampaign(loaded, {
+      archiveDir: arch,
+      tools: {
+        runReplayJson(req) {
+          if (req.id === 'val-private-session-300') {
+            throw new Error('dsh-replay failed (exit 1): session "val-private-session-300" not found')
+          }
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+        },
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+          : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+        runReader() {},
+        runProposer(input) {
+          capturedInput = input
+          return { proposals: [], stop: true }
+        }
+      }
+    })
+
+    const c1 = res.candidates.find(c => c.id === 'c1')
+    assert.equal(c1.status, 'error')
+    assert.equal(c1.stage, 'validation')
+    assert.equal(c1.reason, 'Validation infrastructure error.')
+    assert.match(c1.internalError, /val-private-session-300/)
+
+    assert.ok(capturedInput)
+    const serialized = JSON.stringify(capturedInput)
+    assert.equal(serialized.includes('val-private-session-300'), false)
+    assert.equal(serialized.includes('internalError'), false)
+    assert.equal(capturedInput.history.find(h => h.id === 'c1').reason, 'Validation infrastructure error.')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (0.3.1): cross-split task identity isolation rejects renamed duplicate session/checkpoint', () => {
+  const dir = makeTempDir('dsh-orch-v031-ident-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    const base = {
+      version: 1,
+      campaign: 'ident-test',
+      tasks: [{ id: 'train-1', sessionId: 'session-abc', turn: 1, spec: specPath }],
+      candidates: [{ name: 'c1', variant: { system: 'x' } }]
+    }
+
+    // Same sessionId + turn with different id across tasks vs validation -> REJECT
+    assert.throws(
+      () => loadCampaignConfig({
+        ...base,
+        validation: { tasks: [{ id: 'val-1', sessionId: 'session-abc', turn: 1, spec: specPath }] }
+      }),
+      /duplicates a campaign task identity/
+    )
+
+    // Same sessionId + turn with different id across tasks vs holdout -> REJECT
+    assert.throws(
+      () => loadCampaignConfig({
+        ...base,
+        holdout: { tasks: [{ id: 'test-1', sessionId: 'session-abc', turn: 1, spec: specPath }] }
+      }),
+      /duplicates a campaign\/validation task identity/
+    )
+
+    // Same sessionId + turn across validation vs holdout -> REJECT
+    assert.throws(
+      () => loadCampaignConfig({
+        ...base,
+        validation: { tasks: [{ id: 'val-1', sessionId: 'session-xyz', turn: 2, spec: specPath }] },
+        holdout: { tasks: [{ id: 'test-1', sessionId: 'session-xyz', turn: 2, spec: specPath }] }
+      }),
+      /duplicates a campaign\/validation task identity/
+    )
+
+    // Different turn -> ALLOW
+    assert.doesNotThrow(() => loadCampaignConfig({
+      ...base,
+      holdout: { tasks: [{ id: 'test-1', sessionId: 'session-abc', turn: 2, spec: specPath }] }
+    }))
+
+    // Different project -> ALLOW
+    assert.doesNotThrow(() => loadCampaignConfig({
+      ...base,
+      project: 'proj-train',
+      holdout: { project: 'proj-holdout', tasks: [{ id: 'test-1', sessionId: 'session-abc', turn: 1, spec: specPath }] }
+    }))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (0.3.1 review): nulled patchSnapshotRelPath, deleted variant, Stage 0b unverified parent, verification.json sync, and standalone verify isolation', async () => {
+  const { verifyHarnessSnapshot } = await import('./harness.mjs')
+  const dir = makeTempDir('dsh-orch-v031-rev-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    const pluginPath = join(dir, 'p.mjs')
+    const patch1 = join(dir, 'patch1.yml')
+    const patch2 = join(dir, 'patch2.yml')
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n')
+    writeFileSync(pluginPath, 'export const X = 1\n')
+    writeFileSync(patch1, '- insert:\n    - id: p\n      name: ./p.mjs\n')
+    writeFileSync(patch2, '- insert:\n    - id: p\n      name: ./p.mjs\n# changed\n')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'rev-031',
+      tasks: [{ id: 'search-t1', sessionId: 'sess-search-1', at: 0, spec: specPath }],
+      seedVariant: { patch: patch1, system: 'base' },
+      mutation: { allowFields: ['system', 'patch'], maxChangedLines: 5, freezeEvalSpecs: false },
+      candidates: [{ name: 'c1', variant: { patch: patch2 } }],
+      holdout: { tasks: [{ id: 'h1', sessionId: 'sess-hold-1', at: 0, spec: specPath }], repeats: 1 },
+      reports: { enabled: false },
+      budget: { maxReplayCalls: 2 }
+    })
+
+    const tools = {
+      runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }),
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+      runReader() {}
+    }
+
+    const arch = join(dir, 'arch')
+    const r1 = runCampaign(loaded, { archiveDir: arch, tools })
+    assert.equal(r1.holdout.status, 'admitted')
+
+    // 1. Standalone verifyHoldout rejects leaked search task with renamed ID
+    assert.throws(
+      () => verifyHoldout(arch, { tasks: [{ id: 'renamed-search', sessionId: 'sess-search-1', at: 0, spec: specPath }] }, { candidateId: 'c1', tools }),
+      /duplicates a campaign\/validation task identity/
+    )
+
+    // 2. When holdout changes and budget is exhausted on --resume, verification.json on disk is synced to unverified
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n# holdout changed\n')
+    const r2 = runCampaign(loaded, { archiveDir: arch, resume: true, tools })
+    assert.equal(r2.holdout.status, 'unverified')
+    const diskVerify = JSON.parse(readFileSync(join(arch, 'holdout', 'c1', 'verification.json'), 'utf8'))
+    assert.equal(diskVerify.status, 'unverified')
+    assert.equal(diskVerify.holdoutHash, r2.holdout.holdoutHash)
+
+    // 3. Nulling manifest.patchSnapshotRelPath (keeping filesHash/manifestHash intact) fails verifyHarnessSnapshot
+    const c1 = r1.candidates.find(c => c.id === 'c1')
+    const origManifestText = readFileSync(c1.harness.manifestPath, 'utf8')
+    const parsedManifest = JSON.parse(origManifestText)
+    parsedManifest.patchSnapshotRelPath = null
+    writeFileSync(c1.harness.manifestPath, JSON.stringify(parsedManifest, null, 2))
+    assert.throws(() => verifyHarnessSnapshot(c1), err => err.code === 'HARNESS_SNAPSHOT_TAMPERED')
+    writeFileSync(c1.harness.manifestPath, origManifestText)
+
+    // 4. Non-object variant fails verifyHarnessSnapshot cleanly with HARNESS_SNAPSHOT_TAMPERED
+    assert.throws(
+      () => verifyHarnessSnapshot({ ...c1, variant: null }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+
+    // 5. Deleting parent manifest.json mid-campaign before evaluating a child with a NEW patch halts Stage 0b with harness_tampered
+    const stage0bArch = join(dir, 'arch-stage0b')
+    const stage0bCfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'rev-031-stage0b',
+      tasks: [{ id: 'search-t1', sessionId: 'sess-search-1', at: 0, spec: specPath }],
+      seedVariant: { patch: patch1, system: 'base' },
+      mutation: { allowFields: ['system', 'patch'], maxChangedLines: 5, freezeEvalSpecs: false },
+      candidates: [{ name: 'c1', variant: { patch: patch2 } }],
+      proposer: { command: [process.execPath, '-e', 'console.log("{}")'] },
+      selectionPolicy: 'latest_admitted',
+      reports: { enabled: false },
+      budget: { maxRounds: 1, maxCandidates: 5, maxReplayCalls: 10 }
+    })
+    const stage0bRes = runCampaign(stage0bCfg, {
+      archiveDir: stage0bArch,
+      tools: {
+        ...tools,
+        runProposer() {
+          rmSync(join(stage0bArch, 'candidates', 'c1', 'harness', 'manifest.json'))
+          return { proposals: [{ name: 'c2', variant: { patch: patch2 } }] }
+        }
+      }
+    })
+    assert.equal(stage0bRes.status, 'error')
+    assert.equal(stage0bRes.stopReason, 'harness_tampered')
+
+    // 6. Deleting candidate.variant in state.json fails --resume with HARNESS_SNAPSHOT_TAMPERED
+    const statePath = join(arch, 'state.json')
+    const stateObj = JSON.parse(readFileSync(statePath, 'utf8'))
+    const c1State = stateObj.candidates.find(c => c.id === 'c1')
+    delete c1State.variant
+    writeFileSync(statePath, JSON.stringify(stateObj, null, 2))
+    assert.throws(
+      () => runCampaign(loaded, { archiveDir: arch, resume: true, tools }),
+      err => err.code === 'HARNESS_SNAPSHOT_TAMPERED'
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
+
 

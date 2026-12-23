@@ -12,7 +12,7 @@ export const CANDIDATE_STATUSES = Object.freeze(['seed', 'admitted', 'rejected',
 export const CANDIDATE_STAGES = Object.freeze(['mutation', 'preflight', 'canary', 'full', 'validation'])
 export const PREFLIGHT_WHEN = Object.freeze(['always', 'has_patch'])
 export const PREFLIGHT_FORMATS = Object.freeze(['exit_code', 'json'])
-export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals', 'eval_tampered'])
+export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals', 'eval_tampered', 'harness_tampered'])
 export const REPORT_FORMATS = Object.freeze(['html', 'md'])
 export const VARIANT_FIELDS = Object.freeze([
   'inject',
@@ -316,7 +316,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     : undefined
   const project = raw.project !== undefined ? validateProjectName(raw.project) : undefined
   const validation = raw.validation !== undefined && raw.validation !== null
-    ? validateValidation(raw.validation, { tasks, repeats, baseDir })
+    ? validateValidation(raw.validation, { tasks, repeats, baseDir, project })
     : undefined
   const holdout = raw.holdout !== undefined && raw.holdout !== null
     ? validateHoldout(raw.holdout, { baseDir, campaignTasks: tasks, validationTasks: validation?.tasks ?? [], project })
@@ -498,14 +498,26 @@ function validateMutation(rawMutation, { baseDir }) {
   return out
 }
 
-function validateValidation(rawValidation, { tasks, repeats, baseDir }) {
+function taskIdentityKey(task, project) {
+  const storeKey = task.store
+    ? (process.platform === 'win32' ? resolve(task.store).toLowerCase() : resolve(task.store))
+    : ''
+  const point = task.at !== undefined ? `at:${task.at}` : `turn:${task.turn}`
+  return JSON.stringify([project ?? '', storeKey, task.sessionId, point])
+}
+
+function validateValidation(rawValidation, { tasks, repeats, baseDir, project }) {
   if (!isPlainObject(rawValidation)) throw new Error('Invalid validation: expected object')
   checkAllowedKeys(rawValidation, VALIDATION_KEYS, 'validation')
   const valTasks = validateTasks(rawValidation.tasks, { baseDir, label: 'validation.tasks' })
   const mainIds = new Set(tasks.map(t => t.id))
+  const mainIdentities = new Set(tasks.map(t => taskIdentityKey(t, project)))
   for (const t of valTasks) {
     if (mainIds.has(t.id)) {
       throw new Error(`Invalid validation.tasks: task id "${t.id}" overlaps with campaign tasks`)
+    }
+    if (mainIdentities.has(taskIdentityKey(t, project))) {
+      throw new Error(`Invalid validation.tasks: task "${t.id}" duplicates a campaign task identity (project/store/sessionId/at|turn)`)
     }
   }
   const valRepeats = rawValidation.repeats !== undefined
@@ -548,9 +560,13 @@ export function validateHoldout(rawHoldout, { baseDir = process.cwd(), campaignT
   const holdoutProject = obj.project !== undefined ? validateProjectName(obj.project) : project
   const holdoutTasks = validateTasks(obj.tasks, { baseDir: effectiveBase, label: 'holdout.tasks' })
   const reservedIds = new Set([...campaignTasks.map(t => t.id), ...validationTasks.map(t => t.id)])
+  const reservedIdentities = new Set([...campaignTasks, ...validationTasks].map(t => taskIdentityKey(t, project)))
   for (const t of holdoutTasks) {
     if (reservedIds.has(t.id)) {
       throw new Error(`Invalid holdout.tasks: task id "${t.id}" overlaps with campaign/validation tasks`)
+    }
+    if (reservedIdentities.has(taskIdentityKey(t, holdoutProject))) {
+      throw new Error(`Invalid holdout.tasks: task "${t.id}" duplicates a campaign/validation task identity (project/store/sessionId/at|turn)`)
     }
   }
   const holdoutRepeats = obj.repeats !== undefined

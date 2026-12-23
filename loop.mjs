@@ -25,9 +25,11 @@ import {
 import { loadHoldoutConfig, maxReplayCallsPerCandidate, validateCandidateName } from './config.mjs'
 import {
   buildEvalFreezeManifest,
+  computeHoldoutHash,
   evaluateMutationBudget,
   materializeHarnessSnapshot,
-  verifyEvalFreeze
+  verifyEvalFreeze,
+  verifyHarnessSnapshot
 } from './harness.mjs'
 
 function finiteOrNull(value) {
@@ -263,7 +265,9 @@ function summarizeCandidatesForProposer(state) {
     parentId: c.parentId,
     round: c.round,
     status: c.status,
-    reason: c.reason,
+    reason: (c.stage === 'validation' && c.status === 'error')
+      ? 'Validation infrastructure error.'
+      : c.reason,
     hypothesis: c.hypothesis,
     variant: c.variant,
     metrics: c.metrics,
@@ -311,16 +315,40 @@ function renderReports({ archiveDir, candDir, candidateId, aggregateResult, eval
   return out
 }
 
-function checkEvalFreeze(archiveDir, state, round, candidateId = null) {
-  if (!state?.evalFreeze) return
+function checkEvalFreeze(archiveDir, state, round, candidateId = null, extraFreeze = null) {
+  for (const freeze of [state?.evalFreeze, extraFreeze]) {
+    if (!freeze) continue
+    try {
+      verifyEvalFreeze(freeze)
+    } catch (err) {
+      if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+        appendArchiveEvent(archiveDir, {
+          event: 'eval_freeze_violation',
+          round,
+          ...(candidateId && { candidateId }),
+          error: err.message
+        })
+      }
+      throw err
+    }
+  }
+}
+
+function checkHarnessSnapshot(archiveDir, candidate, round = 0) {
+  if (!candidate?.harness) return null
   try {
-    verifyEvalFreeze(state.evalFreeze)
+    if (candidate.variant === undefined || candidate.variant === null || typeof candidate.variant !== 'object' || Array.isArray(candidate.variant)) {
+      const err = new Error(`Harness snapshot violation: missing or invalid variant metadata for candidate "${candidate.id ?? 'unknown'}"`)
+      err.code = 'HARNESS_SNAPSHOT_TAMPERED'
+      throw err
+    }
+    return verifyHarnessSnapshot(candidate)
   } catch (err) {
-    if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+    if (err?.code === 'HARNESS_SNAPSHOT_TAMPERED') {
       appendArchiveEvent(archiveDir, {
-        event: 'eval_freeze_violation',
+        event: 'harness_snapshot_violation',
         round,
-        ...(candidateId && { candidateId }),
+        candidateId: candidate.id,
         error: err.message
       })
     }
@@ -328,17 +356,15 @@ function checkEvalFreeze(archiveDir, state, round, candidateId = null) {
   }
 }
 
-function resolveExecVariant(candidate) {
+function resolveExecVariant(candidate, { archiveDir = null, round = 0 } = {}) {
   if (!candidate) return {}
   const base = { ...(candidate.variant ?? {}) }
-  if (candidate.harness?.dir && existsSync(candidate.harness.manifestPath)) {
-    try {
-      const manifest = JSON.parse(readFileSync(candidate.harness.manifestPath, 'utf8'))
-      if (manifest.patchSnapshotRelPath) {
-        base.patch = join(candidate.harness.dir, manifest.patchSnapshotRelPath)
-      }
-    } catch {
-      // Fall back to recorded variant if manifest cannot be read
+  if (candidate.harness) {
+    const manifest = archiveDir
+      ? checkHarnessSnapshot(archiveDir, candidate, round)
+      : verifyHarnessSnapshot(candidate)
+    if (manifest?.patchSnapshotRelPath) {
+      base.patch = join(candidate.harness.dir, manifest.patchSnapshotRelPath)
     }
   }
   return base
@@ -357,7 +383,8 @@ function runTaskEvaluation({
   repeats,
   outTaskDir,
   worktreesDir,
-  tools
+  tools,
+  extraFreeze = null
 }) {
   // Clear partial checkouts from any interrupted prior attempt of this candidate/task.
   rmSync(worktreesDir, { recursive: true, force: true })
@@ -385,7 +412,7 @@ function runTaskEvaluation({
   const replayCompare = tools.runReplayJson(replayReq)
   writeJsonAtomic(join(outTaskDir, 'replay-compare.json'), replayCompare)
 
-  checkEvalFreeze(archiveDir, state, round, candidateName)
+  checkEvalFreeze(archiveDir, state, round, candidateName, extraFreeze)
   const evalCompare = tools.runEvalJson({
     action: 'compare',
     result: replayCompare,
@@ -562,14 +589,15 @@ function evaluateCandidate({
   candidateSpec,
   parentCandidate,
   round,
-  tools
+  tools,
+  sessionHoldoutFreeze = null
 }) {
   const seedCandidate = state.candidates.find(c => c.id === 'seed') ?? null
   const baselineCandidate = config.baselineMode === 'parent'
     ? parentCandidate
     : (seedCandidate ?? parentCandidate)
   const baselineVariant = baselineCandidate?.variant ?? {}
-  const baselineExecVariant = resolveExecVariant(baselineCandidate)
+  let baselineExecVariant = baselineVariant
   const candVariant = effectiveVariant(parentCandidate?.variant, candidateSpec.variant)
   const candDir = candidateDir(archiveDir, candidateSpec.name)
   mkdirSync(candDir, { recursive: true })
@@ -595,10 +623,13 @@ function evaluateCandidate({
   let currentStage = config.mutation ? 'mutation' : (config.preflight ? 'preflight' : (config.canary ? 'canary' : 'full'))
   let finalizedEarly = false
   let evalTampered = false
+  let harnessTampered = false
   let candExecVariant = candVariant
 
   try {
-    // Stage 0a: materialize immutable candidate harness snapshot & complexity metrics
+    // Stage 0a: verify baseline & parent snapshots, then materialize immutable candidate harness snapshot
+    baselineExecVariant = resolveExecVariant(baselineCandidate, { archiveDir, round })
+    const verifiedParentManifest = checkHarnessSnapshot(archiveDir, parentCandidate, round)
     const includeFiles = config.mutation?.includeFiles ?? []
     const snap = materializeHarnessSnapshot({
       archiveDir,
@@ -617,11 +648,8 @@ function evaluateCandidate({
     // Stage 0b: structural mutation budget trust region (0 LLM tokens)
     if (config.mutation) {
       currentStage = 'mutation'
-      let parentManifest = { files: [], filesHash: '' }
+      const parentManifest = verifiedParentManifest ?? { files: [], filesHash: '' }
       const parentHarnessDir = parentCandidate?.harness?.dir ?? null
-      if (parentHarnessDir && existsSync(parentCandidate.harness.manifestPath)) {
-        parentManifest = JSON.parse(readFileSync(parentCandidate.harness.manifestPath, 'utf8'))
-      }
       const mutation = evaluateMutationBudget({
         mutationCfg: config.mutation,
         parentVariant: parentCandidate?.variant ?? {},
@@ -667,7 +695,8 @@ function evaluateCandidate({
         round,
         tools
       })
-      checkEvalFreeze(archiveDir, state, round, record.id)
+      checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
+      checkHarnessSnapshot(archiveDir, record, round)
       record.preflight = summary
       if (summary.status === 'fail') {
         record.status = 'rejected'
@@ -712,7 +741,8 @@ function evaluateCandidate({
           repeats: config.canary.repeats,
           outTaskDir,
           worktreesDir,
-          tools
+          tools,
+          extraFreeze: sessionHoldoutFreeze
         })
         canaryEvalResults.push(entry)
         if (reuseInFull) reusableCanaryResults.set(task.id, entry)
@@ -726,7 +756,7 @@ function evaluateCandidate({
         result: canaryAggInput,
         ...(config.canary.aggregateConfig && { config: config.canary.aggregateConfig })
       }
-      checkEvalFreeze(archiveDir, state, round, record.id)
+      checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
       const canaryAggregateResult = tools.runEvalJson(canaryAggReq)
       writeJsonAtomic(join(candDir, 'canary', 'eval-aggregate.json'), canaryAggregateResult)
 
@@ -796,7 +826,8 @@ function evaluateCandidate({
           repeats: config.repeats,
           outTaskDir: taskDir(archiveDir, candidateSpec.name, task.id),
           worktreesDir: taskWorktreesDir(archiveDir, candidateSpec.name, task.id),
-          tools
+          tools,
+          extraFreeze: sessionHoldoutFreeze
         })
         evalResults.push(entry)
       }
@@ -809,7 +840,7 @@ function evaluateCandidate({
         result: aggInput,
         ...(config.aggregateConfig && { config: config.aggregateConfig })
       }
-      checkEvalFreeze(archiveDir, state, round, record.id)
+      checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
       const aggregateResult = tools.runEvalJson(aggReq)
       writeJsonAtomic(join(candDir, 'eval-aggregate.json'), aggregateResult)
 
@@ -868,7 +899,7 @@ function evaluateCandidate({
         const valBaselineCand = config.validation.baselineMode === 'parent'
           ? parentCandidate
           : (seedCandidate ?? parentCandidate)
-        const valBaselineExecVariant = resolveExecVariant(valBaselineCand)
+        const valBaselineExecVariant = resolveExecVariant(valBaselineCand, { archiveDir, round })
         const valEvalResults = []
         for (const task of config.validation.tasks) {
           const entry = runTaskEvaluation({
@@ -883,7 +914,8 @@ function evaluateCandidate({
             repeats: config.validation.repeats,
             outTaskDir: validationTaskDir(archiveDir, candidateSpec.name, task.id),
             worktreesDir: stageWorktreesDir(archiveDir, 'validation', candidateSpec.name, task.id),
-            tools
+            tools,
+            extraFreeze: sessionHoldoutFreeze
           })
           valEvalResults.push(entry)
         }
@@ -895,7 +927,7 @@ function evaluateCandidate({
           result: valAggInput,
           ...(config.validation.aggregateConfig && { config: config.validation.aggregateConfig })
         }
-        checkEvalFreeze(archiveDir, state, round, record.id)
+        checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
         const valAggResult = tools.runEvalJson(valAggReq)
         writeJsonAtomic(join(candDir, 'validation', 'eval-aggregate.json'), valAggResult)
 
@@ -955,10 +987,19 @@ function evaluateCandidate({
   } catch (err) {
     record.status = 'error'
     if (hasTieredGating) record.stage = currentStage
-    record.reason = err.message
     state.budgetUsed.consecutiveErrors += 1
     if (err?.code === 'EVAL_FREEZE_VIOLATION') {
       evalTampered = true
+      record.reason = err.message
+    } else if (err?.code === 'HARNESS_SNAPSHOT_TAMPERED') {
+      harnessTampered = true
+      record.reason = err.message
+    } else if (currentStage === 'validation') {
+      // Keep raw error details inside the archive only; never leak validation session/task IDs to proposer.
+      record.internalError = err.message
+      record.reason = 'Validation infrastructure error.'
+    } else {
+      record.reason = err.message
     }
   }
 
@@ -981,13 +1022,16 @@ function evaluateCandidate({
     ...(record.stage !== undefined && { stage: record.stage }),
     reason: record.reason
   })
-  return { record, evalTampered }
+  return { record, evalTampered, harnessTampered }
 }
 
-export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, tools, state: existingState } = {}) {
+export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, tools, state: existingState, sessionHoldoutFreeze = null } = {}) {
   const loaded = existingState ? { dir: archiveDir, state: existingState } : loadArchive(archiveDir)
   const { dir, state } = loaded
-  const holdout = loadHoldoutConfig(holdoutInput, { project: state.project })
+  const holdout = loadHoldoutConfig(holdoutInput, {
+    project: state.project,
+    campaignTasks: state.reservedTasks ?? []
+  })
 
   const targetId = candidateId || state.bestCandidateId
   if (!targetId || targetId === 'seed') {
@@ -1002,8 +1046,9 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     throw new Error('Archive is missing seed candidate required for Fresh Seed holdout verification')
   }
 
-  const seedExecVariant = resolveExecVariant(seedCandidate)
-  const targetExecVariant = resolveExecVariant(targetCandidate)
+  const seedExecVariant = resolveExecVariant(seedCandidate, { archiveDir: dir, round: state.round })
+  const targetExecVariant = resolveExecVariant(targetCandidate, { archiveDir: dir, round: state.round })
+  const holdoutHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
   const holdoutDir = join(dir, 'holdout', targetId)
   mkdirSync(holdoutDir, { recursive: true })
 
@@ -1023,7 +1068,8 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
       repeats: holdout.repeats,
       outTaskDir: holdoutTaskDir(dir, targetId, task.id),
       worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),
-      tools
+      tools,
+      extraFreeze: sessionHoldoutFreeze
     })
     evalResults.push(entry)
   }
@@ -1036,7 +1082,7 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     result: aggInput,
     ...(holdout.aggregateConfig && { config: holdout.aggregateConfig })
   }
-  checkEvalFreeze(dir, state, state.round, targetId)
+  checkEvalFreeze(dir, state, state.round, targetId, sessionHoldoutFreeze)
   const aggregateResult = tools.runEvalJson(aggReq)
   writeJsonAtomic(join(holdoutDir, 'eval-aggregate.json'), aggregateResult)
 
@@ -1053,6 +1099,7 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     producer: 'dsh-agent-rsi/orchestrator',
     candidateId: targetId,
     baselineId: 'seed (fresh)',
+    holdoutHash,
     status: admission.status,
     reason: admission.reason,
     taskCount: holdout.tasks.length,
@@ -1075,6 +1122,7 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     event: 'holdout_verified',
     candidateId: targetId,
     baselineId: 'seed (fresh)',
+    holdoutHash,
     status: result.status,
     taskCount: result.taskCount,
     repeats: result.repeats,
@@ -1096,20 +1144,40 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     resume
   })
 
+  // Archive-internal task identity registry so standalone `verify` rejects leaked search/validation tasks.
+  if (!Array.isArray(state.reservedTasks)) {
+    state.reservedTasks = [...config.tasks, ...(config.validation?.tasks ?? [])].map(t => ({
+      id: t.id,
+      sessionId: t.sessionId,
+      ...(t.at !== undefined ? { at: t.at } : { turn: t.turn }),
+      ...(t.store && { store: t.store })
+    }))
+    saveArchiveState(dir, state)
+  }
+
   if (resumed) {
+    // Re-verify all materialized snapshots before resuming any search or holdout step.
+    for (const c of state.candidates) {
+      checkHarnessSnapshot(dir, c, state.round)
+    }
     state.status = 'running'
     state.stopReason = null
     state.budgetUsed.consecutiveErrors = 0
     appendArchiveEvent(dir, { event: 'campaign_resumed', round: state.round })
   }
 
-  // Build or verify deep eval freeze manifest when mutation.freezeEvalSpecs is enabled (default true when mutation is set).
+  // Build or verify persistent eval freeze manifest (search/validation only so operators may swap holdout on --resume),
+  // plus an in-memory session freeze covering holdout to catch mid-run tampering by a proposer.
+  let sessionHoldoutFreeze = null
   if (config.mutation?.freezeEvalSpecs) {
     if (!state.evalFreeze) {
-      state.evalFreeze = buildEvalFreezeManifest(config, { baseDir })
+      state.evalFreeze = buildEvalFreezeManifest(config, { baseDir, includeHoldout: false })
       saveArchiveState(dir, state)
     } else {
       verifyEvalFreeze(state.evalFreeze)
+    }
+    if (config.holdout) {
+      sessionHoldoutFreeze = buildEvalFreezeManifest({ tasks: [], holdout: config.holdout }, { baseDir, includeHoldout: true })
     }
   }
 
@@ -1173,7 +1241,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     if (!parentCandidate) {
       throw new Error(`Candidate "${spec.name}" references unknown parentId "${spec.parentId}"`)
     }
-    const { evalTampered } = evaluateCandidate({
+    const { evalTampered, harnessTampered } = evaluateCandidate({
       archiveDir: dir,
       baseDir,
       state,
@@ -1181,11 +1249,16 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       candidateSpec: spec,
       parentCandidate,
       round: 0,
-      tools
+      tools,
+      sessionHoldoutFreeze
     })
     existingIds.add(spec.name)
     if (evalTampered) {
       stopReason = 'eval_tampered'
+      break
+    }
+    if (harnessTampered) {
+      stopReason = 'harness_tampered'
       break
     }
     if (state.budgetUsed.consecutiveErrors >= config.budget.maxConsecutiveErrors) {
@@ -1228,7 +1301,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       let proposerOutput
       try {
         proposerOutput = tools.runProposer(proposerInput, config.proposer, { baseDir })
-        checkEvalFreeze(dir, state, nextRound)
+        checkEvalFreeze(dir, state, nextRound, null, sessionHoldoutFreeze)
         writeJsonAtomic(join(roundDir, 'proposer-output.json'), proposerOutput)
       } catch (err) {
         if (err?.code === 'EVAL_FREEZE_VIOLATION') {
@@ -1267,7 +1340,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           halted = true
           break
         }
-        const { evalTampered } = evaluateCandidate({
+        const { evalTampered, harnessTampered } = evaluateCandidate({
           archiveDir: dir,
           baseDir,
           state,
@@ -1280,11 +1353,17 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           },
           parentCandidate,
           round: nextRound,
-          tools
+          tools,
+          sessionHoldoutFreeze
         })
         existingIds.add(name)
         if (evalTampered) {
           stopReason = 'eval_tampered'
+          halted = true
+          break
+        }
+        if (harnessTampered) {
+          stopReason = 'harness_tampered'
           halted = true
           break
         }
@@ -1302,37 +1381,89 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   if (
     config.holdout &&
     stopReason !== 'eval_tampered' &&
+    stopReason !== 'harness_tampered' &&
     state.bestCandidateId &&
-    state.bestCandidateId !== 'seed' &&
-    !(state.holdout && state.holdout.candidateId === state.bestCandidateId && state.holdout.status !== 'error') &&
-    state.budgetUsed.replayCalls + config.holdout.tasks.length <= config.budget.maxReplayCalls
+    state.bestCandidateId !== 'seed'
   ) {
-    try {
-      verifyHoldout(dir, config.holdout, { candidateId: state.bestCandidateId, tools, state })
-    } catch (err) {
-      if (err?.code === 'EVAL_FREEZE_VIOLATION') {
-        stopReason = 'eval_tampered'
+    const targetCandidate = state.candidates.find(c => c.id === state.bestCandidateId) ?? null
+    const expectedHoldoutHash = computeHoldoutHash(config.holdout, { candidate: targetCandidate, seedCandidate })
+    const holdoutMatches =
+      state.holdout &&
+      state.holdout.candidateId === state.bestCandidateId &&
+      state.holdout.status !== 'error' &&
+      state.holdout.status !== 'unverified' &&
+      state.holdout.holdoutHash === expectedHoldoutHash
+
+    if (!holdoutMatches) {
+      if (state.budgetUsed.replayCalls + config.holdout.tasks.length <= config.budget.maxReplayCalls) {
+        try {
+          verifyHoldout(dir, config.holdout, {
+            candidateId: state.bestCandidateId,
+            tools,
+            state,
+            sessionHoldoutFreeze
+          })
+        } catch (err) {
+          if (err?.code === 'EVAL_FREEZE_VIOLATION') {
+            stopReason = 'eval_tampered'
+          } else if (err?.code === 'HARNESS_SNAPSHOT_TAMPERED') {
+            stopReason = 'harness_tampered'
+          } else {
+            const reportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
+            mkdirSync(dirname(reportPath), { recursive: true })
+            state.holdout = {
+              schemaVersion: 1,
+              producer: 'dsh-agent-rsi/orchestrator',
+              candidateId: state.bestCandidateId,
+              baselineId: 'seed (fresh)',
+              holdoutHash: expectedHoldoutHash,
+              status: 'error',
+              reason: err.message,
+              taskCount: config.holdout.tasks.length,
+              repeats: config.holdout.repeats,
+              metrics: null,
+              baselineMetrics: null,
+              aggregateVerdict: null,
+              verifiedAt: new Date().toISOString(),
+              reportPath
+            }
+            writeJsonAtomic(reportPath, state.holdout)
+            appendArchiveEvent(dir, { event: 'holdout_error', candidateId: state.bestCandidateId, error: err.message })
+          }
+        }
       } else {
+        // Holdout definition/spec changed or candidate changed, and budget cannot cover re-verification;
+        // overwrite any stale prior admitted verdict so consumers never trust outdated holdout results.
+        const reportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
+        mkdirSync(dirname(reportPath), { recursive: true })
         state.holdout = {
           schemaVersion: 1,
           producer: 'dsh-agent-rsi/orchestrator',
           candidateId: state.bestCandidateId,
           baselineId: 'seed (fresh)',
-          status: 'error',
-          reason: err.message,
+          holdoutHash: expectedHoldoutHash,
+          status: 'unverified',
+          reason: 'Holdout changed or unverified, and remaining replayCalls budget is insufficient to re-verify.',
           taskCount: config.holdout.tasks.length,
           repeats: config.holdout.repeats,
           metrics: null,
           baselineMetrics: null,
           aggregateVerdict: null,
-          verifiedAt: new Date().toISOString()
+          verifiedAt: new Date().toISOString(),
+          reportPath
         }
-        appendArchiveEvent(dir, { event: 'holdout_error', candidateId: state.bestCandidateId, error: err.message })
+        writeJsonAtomic(reportPath, state.holdout)
+        appendArchiveEvent(dir, {
+          event: 'holdout_unverified',
+          candidateId: state.bestCandidateId,
+          holdoutHash: expectedHoldoutHash,
+          reason: state.holdout.reason
+        })
       }
     }
   }
 
-  state.status = (stopReason === 'consecutive_errors' || stopReason === 'eval_tampered') ? 'error' : 'completed'
+  state.status = (stopReason === 'consecutive_errors' || stopReason === 'eval_tampered' || stopReason === 'harness_tampered') ? 'error' : 'completed'
   state.stopReason = stopReason
   state.finishedAt = new Date().toISOString()
   updateFrontierAndBest(state)

@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { writeJsonAtomic, writeTextAtomic } from './archive.mjs'
-import { VARIANT_FIELDS, isPlainObject } from './config.mjs'
+import { VARIANT_FIELDS, hashObject, isPlainObject } from './config.mjs'
 
 const MAX_SNAPSHOT_FILES = 128
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
@@ -266,6 +266,113 @@ function computeManifestHash({ variant, filesHash }) {
   return sha256Hex(Buffer.from(JSON.stringify({ inline: inlineObj, filesHash })))
 }
 
+function harnessTamperError(message) {
+  const err = new Error(`Harness snapshot violation: ${message}`)
+  err.code = 'HARNESS_SNAPSHOT_TAMPERED'
+  return err
+}
+
+export function verifyHarnessSnapshot(candidate) {
+  if (!candidate?.harness) return null
+  const h = candidate.harness
+  if (
+    !isPlainObject(h) ||
+    typeof h.dir !== 'string' || !h.dir ||
+    typeof h.manifestPath !== 'string' || !h.manifestPath ||
+    typeof h.manifestHash !== 'string' || !h.manifestHash ||
+    typeof h.filesHash !== 'string' || !h.filesHash
+  ) {
+    throw harnessTamperError(`candidate "${candidate.id ?? 'unknown'}" has incomplete harness summary metadata`)
+  }
+  if (candidate.variant !== undefined && !isPlainObject(candidate.variant)) {
+    throw harnessTamperError(`invalid variant metadata for candidate "${candidate.id ?? 'unknown'}"`)
+  }
+  const harnessDir = resolve(h.dir)
+  const manifestPath = resolve(h.manifestPath)
+  if (!isFile(manifestPath)) {
+    throw harnessTamperError(`missing manifest.json for candidate "${candidate.id ?? 'unknown'}": ${manifestPath}`)
+  }
+  let manifest
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  } catch (err) {
+    throw harnessTamperError(`unparseable manifest.json for candidate "${candidate.id ?? 'unknown'}": ${err.message}`)
+  }
+  if (!isPlainObject(manifest) || !Array.isArray(manifest.files)) {
+    throw harnessTamperError(`invalid manifest structure for candidate "${candidate.id ?? 'unknown'}"`)
+  }
+  if (candidate.id !== undefined && manifest.candidateId !== candidate.id) {
+    throw harnessTamperError(`manifest candidateId "${manifest.candidateId}" does not match "${candidate.id}"`)
+  }
+  if (candidate.variant !== undefined) {
+    for (const field of INLINE_TEXT_FIELDS) {
+      if (candidate.variant[field] === undefined) continue
+      const mdPath = join(harnessDir, `${field}.md`)
+      if (!isFile(mdPath)) {
+        throw harnessTamperError(`missing inline snapshot file ${field}.md for candidate "${candidate.id ?? 'unknown'}"`)
+      }
+      const actualText = normalizeText(readFileSync(mdPath, 'utf8'))
+      const expectedText = normalizeText(candidate.variant[field])
+      if (actualText !== expectedText) {
+        throw harnessTamperError(`inline snapshot file ${field}.md modified for candidate "${candidate.id ?? 'unknown'}"`)
+      }
+    }
+  }
+
+  for (const f of manifest.files) {
+    if (
+      !isPlainObject(f) ||
+      typeof f.snapshotRelPath !== 'string' || !f.snapshotRelPath ||
+      typeof f.logicalPath !== 'string' || !f.logicalPath ||
+      typeof f.sha256 !== 'string' || !f.sha256
+    ) {
+      throw harnessTamperError(`invalid file entry in manifest for candidate "${candidate.id ?? 'unknown'}"`)
+    }
+    const abs = resolve(harnessDir, f.snapshotRelPath)
+    const rel = relative(harnessDir, abs)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) {
+      throw harnessTamperError(`file path escapes harness directory for candidate "${candidate.id ?? 'unknown'}": ${f.snapshotRelPath}`)
+    }
+    if (!isFile(abs)) {
+      throw harnessTamperError(`missing snapshot file for candidate "${candidate.id ?? 'unknown'}": ${f.snapshotRelPath}`)
+    }
+    const actualSha = sha256Hex(readFileSync(abs))
+    if (actualSha !== f.sha256) {
+      throw harnessTamperError(`snapshot file modified for candidate "${candidate.id ?? 'unknown'}": ${f.snapshotRelPath}`)
+    }
+  }
+
+  const actualFilesHash = computeFilesHash(manifest.files)
+  if (actualFilesHash !== manifest.filesHash || actualFilesHash !== h.filesHash) {
+    throw harnessTamperError(`filesHash mismatch for candidate "${candidate.id ?? 'unknown'}"`)
+  }
+  if (candidate.variant !== undefined) {
+    if (candidate.variant.patch !== undefined && !manifest.patchSnapshotRelPath) {
+      throw harnessTamperError(`missing patchSnapshotRelPath for patched candidate "${candidate.id ?? 'unknown'}"`)
+    }
+    if (candidate.variant.patch === undefined && manifest.patchSnapshotRelPath) {
+      throw harnessTamperError(`unexpected patchSnapshotRelPath for unpatched candidate "${candidate.id ?? 'unknown'}"`)
+    }
+  }
+  if (manifest.patchSnapshotRelPath) {
+    if (
+      typeof manifest.patchSnapshotRelPath !== 'string' ||
+      !manifest.files.some(f => f.snapshotRelPath === manifest.patchSnapshotRelPath)
+    ) {
+      throw harnessTamperError(`patchSnapshotRelPath missing from manifest files for candidate "${candidate.id ?? 'unknown'}"`)
+    }
+  }
+  if (candidate.variant !== undefined) {
+    const actualManifestHash = computeManifestHash({ variant: candidate.variant, filesHash: actualFilesHash })
+    if (actualManifestHash !== manifest.manifestHash || actualManifestHash !== h.manifestHash) {
+      throw harnessTamperError(`manifestHash mismatch for candidate "${candidate.id ?? 'unknown'}"`)
+    }
+  } else if (manifest.manifestHash !== h.manifestHash) {
+    throw harnessTamperError(`manifestHash mismatch for candidate "${candidate.id ?? 'unknown'}"`)
+  }
+  return manifest
+}
+
 export function materializeHarnessSnapshot({
   archiveDir,
   baseDir,
@@ -296,23 +403,17 @@ export function materializeHarnessSnapshot({
 
   if (canInheritParentFiles) {
     const parentHarnessDir = parentCandidate.harness.dir
-    const parentManifestPath = join(parentHarnessDir, 'manifest.json')
-    if (existsSync(parentManifestPath)) {
-      const parentManifest = JSON.parse(readFileSync(parentManifestPath, 'utf8'))
-      for (const f of parentManifest.files ?? []) {
-        const src = join(parentHarnessDir, f.snapshotRelPath)
-        const dst = join(harnessDir, f.snapshotRelPath)
-        if (!existsSync(src)) {
-          throw new Error(`Parent harness snapshot file missing: ${src}`)
-        }
-        mkdirSync(dirname(dst), { recursive: true })
-        copyFileSync(src, dst)
-        files.push({ ...f })
-      }
-      if (parentManifest.patchSnapshotRelPath) {
-        patchSnapshotRelPath = parentManifest.patchSnapshotRelPath
-        execVariant.patch = join(harnessDir, patchSnapshotRelPath)
-      }
+    const parentManifest = verifyHarnessSnapshot(parentCandidate)
+    for (const f of parentManifest.files ?? []) {
+      const src = join(parentHarnessDir, f.snapshotRelPath)
+      const dst = join(harnessDir, f.snapshotRelPath)
+      mkdirSync(dirname(dst), { recursive: true })
+      copyFileSync(src, dst)
+      files.push({ ...f })
+    }
+    if (parentManifest.patchSnapshotRelPath) {
+      patchSnapshotRelPath = parentManifest.patchSnapshotRelPath
+      execVariant.patch = join(harnessDir, patchSnapshotRelPath)
     }
   } else if (variant.patch !== undefined || includeFiles.length > 0) {
     const discovered = []
@@ -727,18 +828,24 @@ function freezeSpecAndDeps(specPath, map) {
   }
 }
 
-export function buildEvalFreezeManifest(config, { baseDir, extraSpecs = [] } = {}) {
+export function buildEvalFreezeManifest(config, { baseDir, extraSpecs = [], includeHoldout = true } = {}) {
   const fileMap = new Map()
   const specPaths = [
     ...(config.tasks ?? []).map(t => t.spec),
     ...(config.validation?.tasks ?? []).map(t => t.spec),
-    ...(config.holdout?.tasks ?? []).map(t => t.spec),
+    ...(includeHoldout ? (config.holdout?.tasks ?? []).map(t => t.spec) : []),
     ...extraSpecs
   ]
   for (const sp of specPaths) {
     if (typeof sp === 'string' && sp.trim()) freezeSpecAndDeps(sp, fileMap)
   }
-  for (const agg of [config.aggregateConfig, config.canary?.aggregateConfig, config.validation?.aggregateConfig, config.holdout?.aggregateConfig]) {
+  const aggPaths = [
+    config.aggregateConfig,
+    config.canary?.aggregateConfig,
+    config.validation?.aggregateConfig,
+    ...(includeHoldout ? [config.holdout?.aggregateConfig] : [])
+  ]
+  for (const agg of aggPaths) {
     if (typeof agg === 'string' && agg.trim()) addFrozenFile(fileMap, agg, 'aggregateConfig')
   }
   for (const extra of config.mutation?.extraFrozenFiles ?? []) {
@@ -762,6 +869,47 @@ export function buildEvalFreezeManifest(config, { baseDir, extraSpecs = [] } = {
     filesHash: sha256Hex(Buffer.from(JSON.stringify(files.map(f => ({ path: f.path, sha256: f.sha256 }))))),
     files
   }
+}
+
+function collectHoldoutEvalFiles(holdout) {
+  const fileMap = new Map()
+  for (const task of holdout.tasks ?? []) {
+    if (typeof task.spec !== 'string' || !task.spec.trim()) continue
+    const abs = resolve(task.spec)
+    if (isFile(abs)) {
+      freezeSpecAndDeps(abs, fileMap)
+    } else {
+      fileMap.set(abs, { path: abs, role: 'spec', missing: true })
+    }
+  }
+  if (typeof holdout.aggregateConfig === 'string' && holdout.aggregateConfig.trim()) {
+    const abs = resolve(holdout.aggregateConfig)
+    if (isFile(abs)) {
+      addFrozenFile(fileMap, abs, 'aggregateConfig')
+    } else {
+      fileMap.set(abs, { path: abs, role: 'aggregateConfig', missing: true })
+    }
+  }
+  return [...fileMap.values()].sort((a, b) => a.path.localeCompare(b.path))
+}
+
+export function computeHoldoutHash(holdout, { candidate = null, seedCandidate = null } = {}) {
+  const evalFiles = collectHoldoutEvalFiles(holdout)
+  const evalFilesHash = sha256Hex(
+    Buffer.from(JSON.stringify(evalFiles.map(e => ({ path: e.path, sha256: e.sha256 ?? null, missing: Boolean(e.missing) }))))
+  )
+  return hashObject({
+    holdout: {
+      ...(holdout.project !== undefined && { project: holdout.project }),
+      tasks: holdout.tasks,
+      repeats: holdout.repeats,
+      admission: holdout.admission,
+      aggregateConfig: holdout.aggregateConfig
+    },
+    evalFilesHash,
+    candidateManifestHash: candidate?.harness?.manifestHash ?? null,
+    seedManifestHash: seedCandidate?.harness?.manifestHash ?? null
+  })
 }
 
 export function verifyEvalFreeze(freezeManifest) {
