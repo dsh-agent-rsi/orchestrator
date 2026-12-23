@@ -1059,3 +1059,306 @@ test('taskWorktreesDir uses short deterministic wt/<12hex> path and runCampaign 
   }
 })
 
+test('project config preserves configHash when omitted, validates IDs, and propagates project through campaign state and replayReq (hermetic)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-project-unit-'))
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, 'version: 1\nevaluators: []\n', 'utf8')
+
+    const baseRaw = {
+      version: 1,
+      campaign: 'proj-camp',
+      tasks: [{ id: 't1', sessionId: 'sess-1', at: 1, spec: specPath }],
+      candidates: [{ name: 'c1', variant: { inject: 'be concise' } }]
+    }
+    const withoutProj = loadCampaignConfig(baseRaw)
+    assert.equal('project' in withoutProj.config, false)
+
+    const withProj = loadCampaignConfig({ ...baseRaw, project: 'synth-speed' })
+    assert.equal(withProj.config.project, 'synth-speed')
+    assert.notEqual(withProj.configHash, withoutProj.configHash)
+
+    assert.throws(() => loadCampaignConfig({ ...baseRaw, project: 'UpperBad' }), /Invalid project/)
+    assert.throws(() => loadCampaignConfig({ ...baseRaw, project: 'con' }), /Invalid project/)
+    assert.throws(() => loadCampaignConfig({ ...baseRaw, project: 'a'.repeat(33) }), /Invalid project/)
+    assert.throws(() => loadCampaignConfig({ ...baseRaw, project: 'trail.' }), /Invalid project/)
+
+    const seenWithProj = []
+    const archiveWithProj = join(dir, 'archive-with-proj')
+    const stubTools = seen => ({
+      runReplayJson(req) {
+        seen.push(req)
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          ...(req.project && { project: req.project }),
+          parent: req.id,
+          arms: req.variants.map(v => ({ name: v.name, status: 'completed' })),
+          comparison: { baseline: 'baseline', deltas: [] }
+        }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            ...(req.result?.project && { project: req.result.project }),
+            task: 't1',
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1, explain: 'ok' },
+            arms: [],
+            comparisons: []
+          }
+        }
+        return makeFakeAggregate('c1')
+      },
+      runReader(_artifact, { out }) {
+        writeFileSync(out, 'ok', 'utf8')
+        return out
+      }
+    })
+
+    const res = runCampaign(withProj, { archiveDir: archiveWithProj, tools: stubTools(seenWithProj) })
+    assert.equal(res.project, 'synth-speed')
+    assert.equal(seenWithProj[0].project, 'synth-speed')
+    const state = JSON.parse(readFileSync(join(archiveWithProj, 'state.json'), 'utf8'))
+    assert.equal(state.project, 'synth-speed')
+    const summaryMd = readFileSync(join(archiveWithProj, 'summary.md'), 'utf8')
+    assert.ok(summaryMd.includes('| project | synth-speed |'))
+
+    // When project is omitted, replayReq must NOT include project key (replay 0.2.0 compat)
+    const seenUnscoped = []
+    const archiveUnscoped = join(dir, 'archive-unscoped')
+    runCampaign(withoutProj, { archiveDir: archiveUnscoped, tools: stubTools(seenUnscoped) })
+    assert.equal('project' in seenUnscoped[0], false)
+    const stateUnscoped = JSON.parse(readFileSync(join(archiveUnscoped, 'state.json'), 'utf8'))
+    assert.equal('project' in stateUnscoped, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('discover --project isolates per-recording errors, disambiguates colliding task IDs order-independently, and surfaces corruptFiles (hermetic)', async () => {
+  const { invoke, parseArgs } = await import('./cli.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-project-disc-unit-'))
+  try {
+    assert.deepEqual(parseArgs(['discover', '--project', 'synth-multi']), { action: 'discover', project: 'synth-multi' })
+    assert.throws(() => invoke({ action: 'discover', project: 'synth-multi', record: 'x.json' }), /cannot combine/)
+    assert.throws(() => invoke({ action: 'discover', project: 'synth-multi', store: '/tmp/s' }), /does not accept "store"/)
+
+    const recFile1 = join(dir, 'session-1.json')
+    writeFileSync(recFile1, JSON.stringify({
+      id: 'session-1',
+      store: join(dir, 'store'),
+      subagentCheckpoints: [{ id: 'sub-1', parentSession: 'session-1', depth: 1, seq: 1 }],
+      missingCheckpoints: []
+    }), 'utf8')
+
+    const makeTools = recordings => ({
+      runReplayJson(req) {
+        if (req.action === 'list') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            action: 'list',
+            project: req.project,
+            projectDir: join(dir, 'projects', req.project),
+            count: recordings.length,
+            corruptFiles: [{ file: 'broken.json', reason: 'invalid_json' }],
+            recordings
+          }
+        }
+        assert.equal(req.action, 'inspect')
+        assert.equal(req.project, 'synth-multi')
+        if (req.id === 'session-4') {
+          throw new Error('Session log pruned from DSH_HOME')
+        }
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'inspect',
+          project: 'synth-multi',
+          id: req.id,
+          store: req.store,
+          count: 4,
+          at: 3,
+          events: [
+            { seq: 0, type: 'turn/start', turn: 1 },
+            { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true },
+            { seq: 2, type: 'tool/call', turn: 1, step: 1, tool: 'subagent' },
+            { seq: 3, type: 'step/end', turn: 1, step: 1, hasSnapshot: true }
+          ],
+          subagents: req.id === 'session-1'
+            ? { count: 1, accountingComplete: true, concurrentWriters: false, items: [{ id: 'sub-1', hasLog: true, status: 'completed' }] }
+            : { count: 0, accountingComplete: true, concurrentWriters: false, items: [] },
+          graph: { rootId: req.id, nodes: [{ id: req.id }], edges: [] }
+        }
+      }
+    })
+
+    const baseRecs = [
+      { id: 'session-1', task: 'Speed-01', store: join(dir, 'store'), status: 'completed', recordFile: recFile1 },
+      { id: 'session-2', task: 'speed-01', store: join(dir, 'store'), status: 'completed' }, // case-insensitive collision
+      { id: 'session-3', store: join(dir, 'store'), status: 'completed' }, // untagged -> s-<8hex>
+      { id: 'session-4', task: 'pruned-01', store: join(dir, 'store'), status: 'completed' }, // inspect fails
+      { id: '', task: 'ignored', store: join(dir, 'store'), status: 'completed' } // malformed empty id skipped
+    ]
+
+    const batch = invoke({ action: 'discover', project: 'synth-multi', strategy: 'auto' }, { tools: makeTools(baseRecs) })
+    assert.equal(batch.mode, 'project')
+    assert.equal(batch.project, 'synth-multi')
+    assert.equal(batch.summary.recordingCount, 4)
+    assert.equal(batch.entries.length, 4)
+    assert.equal(batch.summary.replayableRootCount, 3)
+    assert.equal(batch.summary.replayableSubagentCount, 1)
+    assert.equal(batch.summary.errorCount, 1)
+    assert.equal('graph' in batch.entries[0], false)
+    assert.equal(batch.entries[3].status, 'error')
+    assert.match(batch.entries[3].error, /pruned/)
+    assert.ok(batch.warnings.some(w => w.includes('broken.json') && w.includes('invalid_json')))
+
+    // Both colliding tasks receive deterministic session-hash suffixes, independent of ordering
+    const taskIds = batch.recommendedTasks.map(t => t.id)
+    assert.match(taskIds[0], /^Speed-01-[a-f0-9]{8}$/)
+    assert.match(taskIds[1], /^speed-01-[a-f0-9]{8}$/)
+    assert.match(taskIds[2], /^s-[a-f0-9]{8}$/)
+    assert.equal(new Set(taskIds.map(x => x.toLowerCase())).size, 3)
+
+    const reversed = invoke(
+      { action: 'discover', project: 'synth-multi', strategy: 'auto' },
+      { tools: makeTools([baseRecs[1], baseRecs[0], baseRecs[2]]) }
+    )
+    const revBySess = new Map(reversed.recommendedTasks.map(t => [t.sessionId, t.id]))
+    assert.equal(revBySess.get('session-1'), taskIds[0])
+    assert.equal(revBySess.get('session-2'), taskIds[1])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const hasSiblingReplayProjects = existsSync(resolve(here, '..', 'replay', 'projects.mjs'))
+
+test('integration (no dsh): project propagates end-to-end through real eval, reader, and replay list', { skip: !(hasSiblingEvalAndReader && hasSiblingReplayProjects) }, async () => {
+  const { runEvalJson, runReader, runReplayJson } = await import('./tools.mjs')
+  const { invoke } = await import('./cli.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-project-int-'))
+  const prevProjectsDir = process.env.DSH_REPLAY_PROJECTS_DIR
+  try {
+    const projectsDir = join(dir, 'projects')
+    process.env.DSH_REPLAY_PROJECTS_DIR = projectsDir
+    const recordsDir = join(projectsDir, 'synth-int', 'records')
+    mkdirSync(recordsDir, { recursive: true })
+    writeFileSync(join(recordsDir, 'session-int-1.json'), JSON.stringify({
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      action: 'record',
+      project: 'synth-int',
+      task: 'int-task-1',
+      id: 'session-int-1',
+      store: join(dir, 'store'),
+      root: join(dir, 'repo'),
+      status: 'completed',
+      reason: 'completed',
+      finalText: 'done',
+      checkpoints: [{ seq: 1, type: 'step/start', turn: 1, step: 1 }],
+      missingCheckpoints: [],
+      startedAt: '2026-12-23T01:00:00.000Z',
+      finishedAt: '2026-12-23T01:00:05.000Z'
+    }, null, 2), 'utf8')
+
+    // 1. Real sibling replay/cli.mjs list inside discover --project
+    const discovered = invoke({ action: 'discover', project: 'synth-int', strategy: 'auto' }, {
+      tools: {
+        runReplayJson(req) {
+          if (req.action === 'list') return runReplayJson(req)
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            action: 'inspect',
+            project: req.project,
+            id: req.id,
+            store: req.store,
+            count: 2,
+            at: 1,
+            events: [
+              { seq: 0, type: 'turn/start', turn: 1 },
+              { seq: 1, type: 'step/start', turn: 1, step: 1, hasSnapshot: true }
+            ]
+          }
+        }
+      }
+    })
+    assert.equal(discovered.recommendedTasks.length, 1)
+    assert.equal(discovered.recommendedTasks[0].id, 'int-task-1')
+
+    // 2. Real sibling eval/cli.mjs and reader/bin/cli.mjs inside runCampaign
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'task: int-task-1',
+      'evaluators:',
+      '  - id: ok',
+      '    type: metric',
+      '    field: status',
+      '    equals: completed',
+      '    required: true'
+    ].join('\n'), 'utf8')
+
+    const loaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'int-camp',
+      project: 'synth-int',
+      tasks: [{ ...discovered.recommendedTasks[0], spec: specPath }],
+      candidates: [{ name: 'c1', variant: { inject: 'be concise' } }]
+    })
+    const archiveDir = join(dir, 'archive')
+    runCampaign(loaded, {
+      archiveDir,
+      tools: {
+        runReplayJson(req) {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            action: 'compare',
+            project: req.project,
+            parent: req.id,
+            at: req.at,
+            boundary: 'step/start',
+            turn: 1,
+            step: 1,
+            store: req.store,
+            arms: req.variants.map((v, idx) => ({
+              name: v.name,
+              project: req.project,
+              id: `child-${idx}`,
+              status: 'completed',
+              steps: idx === 0 ? 3 : 2,
+              modelCalls: idx === 0 ? 3 : 2,
+              toolCalls: 1,
+              toolErrors: 0,
+              durationMs: 100,
+              usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: idx === 0 ? 50 : 30, reasoningTokens: 0 },
+              finalText: 'done'
+            })),
+            comparison: { baseline: 'baseline', deltas: [] }
+          }
+        },
+        runEvalJson,
+        runReader
+      }
+    })
+
+    const aggJson = JSON.parse(readFileSync(join(archiveDir, 'candidates', 'c1', 'eval-aggregate.json'), 'utf8'))
+    assert.equal(aggJson.project, 'synth-int')
+    const aggHtml = readFileSync(join(archiveDir, 'candidates', 'c1', 'reports', 'aggregate.html'), 'utf8')
+    assert.ok(aggHtml.includes('project: synth-int'))
+    const aggMd = readFileSync(join(archiveDir, 'candidates', 'c1', 'reports', 'aggregate.md'), 'utf8')
+    assert.ok(aggMd.includes('> **Project:** `synth-int`'))
+  } finally {
+    if (prevProjectsDir === undefined) delete process.env.DSH_REPLAY_PROJECTS_DIR
+    else process.env.DSH_REPLAY_PROJECTS_DIR = prevProjectsDir
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -40,7 +40,7 @@ export function loadArchive(archiveDir) {
   return { dir, state: readJson(statePath) }
 }
 
-export function createArchive(archiveDir, { campaign, configHash, seedVariant, resume = false }) {
+export function createArchive(archiveDir, { campaign, configHash, seedVariant, project, resume = false }) {
   const dir = resolve(archiveDir)
   const statePath = join(dir, 'state.json')
   if (resume && existsSync(statePath)) {
@@ -61,6 +61,7 @@ export function createArchive(archiveDir, { campaign, configHash, seedVariant, r
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/orchestrator',
     campaign,
+    ...(project !== undefined && { project }),
     configHash,
     status: 'running',
     stopReason: null,
@@ -94,7 +95,7 @@ export function createArchive(archiveDir, { campaign, configHash, seedVariant, r
     ]
   }
   saveArchiveState(dir, state)
-  appendArchiveEvent(dir, { event: 'campaign_started', campaign, configHash })
+  appendArchiveEvent(dir, { event: 'campaign_started', campaign, ...(project !== undefined && { project }), configHash })
   return { dir, state, resumed: false }
 }
 
@@ -273,6 +274,7 @@ export function renderArchiveSummaryMd(state) {
     '',
     '| Field | Value |',
     '| --- | --- |',
+    ...(state.project ? [`| project | ${fmtCell(state.project)} |`] : []),
     `| status | ${fmtCell(state.status)} |`,
     `| stopReason | ${fmtCell(state.stopReason ?? '—')} |`,
     `| configHash | \`${fmtCell(state.configHash)}\` |`,

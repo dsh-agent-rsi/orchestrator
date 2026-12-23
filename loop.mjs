@@ -204,6 +204,7 @@ function evaluateCandidate({
       const replayReq = {
         action: 'compare',
         id: task.sessionId,
+        ...(config.project !== undefined && { project: config.project }),
         ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
         ...(task.store && { store: task.store }),
         out: worktreesDir,
@@ -308,6 +309,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   const { config, configHash, baseDir } = loadedConfig
   const { dir, state, resumed } = createArchive(archiveDir, {
     campaign: config.campaign,
+    ...(config.project !== undefined && { project: config.project }),
     configHash,
     seedVariant: config.seedVariant,
     resume
@@ -390,6 +392,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
         schemaVersion: 1,
         producer: 'dsh-agent-rsi/orchestrator',
         campaign: config.campaign,
+        ...(config.project !== undefined && { project: config.project }),
         round: nextRound,
         maxProposals: config.proposer.maxProposalsPerRound,
         config: config.proposer.config,
@@ -483,6 +486,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
 
   return {
     campaign: state.campaign,
+    ...(state.project !== undefined && { project: state.project }),
     archive: dir,
     configHash: state.configHash,
     status: state.status,

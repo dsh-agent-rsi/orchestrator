@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+- Optional top-level `project` field in `campaign.yaml` (strict lowercase 32-char Windows-safe ID validation), propagated conditionally to `dsh-replay compare`, `state.json`, `proposer-input.json`, and `summary.md` (omitted when unset to preserve pre-0.2.1 `configHash` and `--resume` compatibility).
+- Batch project discovery via `dsh-orchestrator discover --project <NAME>` (calling `dsh-replay list --project` strictly over JSON v1), isolating per-recording inspect failures, deduplicating task IDs case-insensitively with deterministic session-hash suffixes, surfacing `corruptFiles` warnings, and emitting `recommendedTasks[]`.
+
 ### Fixed
 - Placed per-task replay checkouts under a short deterministic `<archiveDir>/wt/<12hex>` directory (`taskWorktreesDir()`) instead of deeply nested `candidates/<id>/tasks/<taskId>/worktrees` paths to prevent Windows `MAX_PATH` failures on deep archive directories. Resuming a v0.2.0 archive leaves any prior `candidates/<id>/tasks/<taskId>/worktrees/` directories untouched on disk.
 

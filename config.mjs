@@ -25,9 +25,16 @@ export const VARIANT_FIELDS = Object.freeze([
 ])
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+export const PROJECT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/
+const WINDOWS_RESERVED_STEMS = new Set([
+  'con', 'prn', 'aux', 'nul',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9'
+])
 const TOP_KEYS = new Set([
   'version',
   'campaign',
+  'project',
   'tasks',
   'repeats',
   'seedVariant',
@@ -61,6 +68,20 @@ function checkAllowedKeys(obj, allowed, label) {
 export function assertNonEmptyString(value, label) {
   if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
     throw new Error(`Invalid ${label}: expected non-empty string`)
+  return value
+}
+
+export function validateProjectName(value) {
+  if (
+    typeof value !== 'string' ||
+    !PROJECT_ID_RE.test(value) ||
+    value.endsWith('.') ||
+    WINDOWS_RESERVED_STEMS.has(value.split('.')[0])
+  ) {
+    throw new Error(
+      `Invalid project "${String(value)}": must match ${PROJECT_ID_RE}, not end with ".", and not use a Windows reserved device name`
+    )
+  }
   return value
 }
 
@@ -334,9 +355,12 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     maxConsecutiveErrors: rawBudget.maxConsecutiveErrors !== undefined ? assertPositiveInt(rawBudget.maxConsecutiveErrors, 'budget.maxConsecutiveErrors') : 3
   }
 
+  const project = raw.project !== undefined ? validateProjectName(raw.project) : undefined
+
   const config = {
     version: 1,
     campaign,
+    ...(project !== undefined && { project }),
     tasks,
     repeats,
     seedVariant,

@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto'
 import { readJson } from './archive.mjs'
-import { assertNonEmptyString } from './config.mjs'
+import { assertNonEmptyString, validateProjectName } from './config.mjs'
+
+const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
 export const DISCOVER_STRATEGIES = Object.freeze([
   'auto',
@@ -38,10 +41,29 @@ function latestCheckpointBefore(events, cutoffSeq) {
   return null
 }
 
-export function discoverTargets({ id, store, recordFile, strategy = 'auto' } = {}, tools) {
+function deriveStableTaskId(rec, usedLower, collidingLower) {
+  const hex8 = createHash('sha256').update(String(rec.id)).digest('hex').slice(0, 8)
+  const hasValidTask = typeof rec.task === 'string' && TASK_ID_RE.test(rec.task)
+  const base = hasValidTask ? rec.task : `s-${hex8}`
+  const isColliding = hasValidTask && collidingLower.has(base.toLowerCase())
+  if (!isColliding && !usedLower.has(base.toLowerCase())) {
+    usedLower.add(base.toLowerCase())
+    return { taskId: base, disambiguated: false }
+  }
+  let candidate = `${base.slice(0, 55)}-${hex8}`
+  if (usedLower.has(candidate.toLowerCase())) {
+    const hex12 = createHash('sha256').update(`${rec.id}:${usedLower.size}`).digest('hex').slice(0, 12)
+    candidate = `s-${hex12}`
+  }
+  usedLower.add(candidate.toLowerCase())
+  return { taskId: candidate, disambiguated: true }
+}
+
+export function discoverTargets({ id, store, recordFile, project, strategy = 'auto' } = {}, tools) {
   if (!DISCOVER_STRATEGIES.includes(strategy)) {
     throw new Error(`Invalid strategy "${String(strategy)}": expected one of ${DISCOVER_STRATEGIES.join(', ')}`)
   }
+  const resolvedProject = project !== undefined ? validateProjectName(project) : undefined
 
   let sessionId = id
   let resolvedStore = store
@@ -65,6 +87,7 @@ export function discoverTargets({ id, store, recordFile, strategy = 'auto' } = {
     action: 'inspect',
     id: sessionId,
     tree: true,
+    ...(resolvedProject !== undefined && { project: resolvedProject }),
     ...(resolvedStore && { store: resolvedStore })
   }
   const inspected = tools.runReplayJson(inspectReq)
@@ -194,6 +217,7 @@ export function discoverTargets({ id, store, recordFile, strategy = 'auto' } = {
   })
 
   return {
+    ...(resolvedProject !== undefined && { project: resolvedProject }),
     root: {
       id: sessionId,
       store: effectiveStore,
@@ -214,5 +238,107 @@ export function discoverTargets({ id, store, recordFile, strategy = 'auto' } = {
     },
     warnings,
     graph
+  }
+}
+
+export function discoverProjectTargets({ project, strategy = 'auto' } = {}, tools) {
+  if (!DISCOVER_STRATEGIES.includes(strategy)) {
+    throw new Error(`Invalid strategy "${String(strategy)}": expected one of ${DISCOVER_STRATEGIES.join(', ')}`)
+  }
+  const validProject = validateProjectName(project)
+  const listed = tools.runReplayJson({ action: 'list', project: validProject })
+  const recordings = Array.isArray(listed.recordings) ? listed.recordings : []
+  const corruptFiles = Array.isArray(listed.corruptFiles) ? listed.corruptFiles : []
+
+  const warnings = []
+  for (const cf of corruptFiles) {
+    if (cf && typeof cf === 'object') {
+      warnings.push(`Corrupt project record "${cf.file ?? 'unknown'}" (${cf.reason ?? 'unknown'}).`)
+    }
+  }
+
+  const validRecordings = recordings.filter(rec => rec && typeof rec.id === 'string' && rec.id.trim())
+  const taskCounts = new Map()
+  for (const rec of validRecordings) {
+    if (typeof rec.task === 'string' && TASK_ID_RE.test(rec.task)) {
+      const k = rec.task.toLowerCase()
+      taskCounts.set(k, (taskCounts.get(k) ?? 0) + 1)
+    }
+  }
+  const collidingLower = new Set([...taskCounts.entries()].filter(([, n]) => n > 1).map(([k]) => k))
+
+  const usedTaskIds = new Set()
+  const entries = []
+  const recommendedTasks = []
+  let replayableRootCount = 0
+  let replayableSubagentCount = 0
+  let errorCount = 0
+  let accountingIncompleteCount = 0
+  let concurrentWriterCount = 0
+
+  for (const rec of validRecordings) {
+    const { taskId, disambiguated } = deriveStableTaskId(rec, usedTaskIds, collidingLower)
+    if (disambiguated && rec.task) {
+      warnings.push(`Duplicate task label "${rec.task}" for session ${rec.id}; disambiguated to "${taskId}".`)
+    }
+    try {
+      const discovered = discoverTargets({
+        id: rec.id,
+        store: rec.store,
+        recordFile: rec.recordFile,
+        project: validProject,
+        strategy
+      }, tools)
+      const { graph: _graph, project: _project, ...rest } = discovered
+      entries.push({
+        id: rec.id,
+        taskId,
+        ...(rec.task && { task: rec.task }),
+        recordStatus: rec.status ?? 'unknown',
+        status: 'ok',
+        ...rest
+      })
+      if (discovered.summary.accountingComplete === false) accountingIncompleteCount += 1
+      if (discovered.summary.concurrentWriters === true) concurrentWriterCount += 1
+      replayableSubagentCount += discovered.summary.replayableSubagents
+      if (discovered.root?.recommendedTarget) {
+        replayableRootCount += 1
+        recommendedTasks.push({
+          id: taskId,
+          ...discovered.root.recommendedTarget
+        })
+      } else {
+        warnings.push(`Recording ${rec.id} (${taskId}) has no replayable root target under strategy "${strategy}".`)
+      }
+    } catch (err) {
+      errorCount += 1
+      warnings.push(`Failed to inspect recording ${rec.id} (${taskId}): ${err.message}`)
+      entries.push({
+        id: rec.id,
+        taskId,
+        ...(rec.task && { task: rec.task }),
+        recordStatus: rec.status ?? 'unknown',
+        status: 'error',
+        error: err.message
+      })
+    }
+  }
+
+  return {
+    mode: 'project',
+    project: validProject,
+    projectDir: listed.projectDir ?? null,
+    strategy,
+    summary: {
+      recordingCount: entries.length,
+      replayableRootCount,
+      replayableSubagentCount,
+      errorCount,
+      accountingIncompleteCount,
+      concurrentWriterCount
+    },
+    entries,
+    recommendedTasks,
+    warnings
   }
 }
