@@ -380,12 +380,17 @@ function runTaskEvaluation({
   candidateName,
   baselineVariant,
   candVariant,
+  baselineCandidate = null,
+  candCandidate = null,
   repeats,
   outTaskDir,
   worktreesDir,
   tools,
   extraFreeze = null
 }) {
+  checkHarnessSnapshot(archiveDir, baselineCandidate, round)
+  checkHarnessSnapshot(archiveDir, candCandidate, round)
+
   // Clear partial checkouts from any interrupted prior attempt of this candidate/task.
   rmSync(worktreesDir, { recursive: true, force: true })
   mkdirSync(dirname(worktreesDir), { recursive: true })
@@ -409,10 +414,20 @@ function runTaskEvaluation({
     ]
   }
   state.budgetUsed.replayCalls += 1
-  const replayCompare = tools.runReplayJson(replayReq)
+  let replayCompare
+  try {
+    replayCompare = tools.runReplayJson(replayReq)
+  } catch (replayErr) {
+    checkEvalFreeze(archiveDir, state, round, candidateName, extraFreeze)
+    checkHarnessSnapshot(archiveDir, baselineCandidate, round)
+    checkHarnessSnapshot(archiveDir, candCandidate, round)
+    throw replayErr
+  }
   writeJsonAtomic(join(outTaskDir, 'replay-compare.json'), replayCompare)
 
   checkEvalFreeze(archiveDir, state, round, candidateName, extraFreeze)
+  checkHarnessSnapshot(archiveDir, baselineCandidate, round)
+  checkHarnessSnapshot(archiveDir, candCandidate, round)
   const evalCompare = tools.runEvalJson({
     action: 'compare',
     result: replayCompare,
@@ -738,6 +753,8 @@ function evaluateCandidate({
           candidateName: candidateSpec.name,
           baselineVariant: baselineExecVariant,
           candVariant: candExecVariant,
+          baselineCandidate,
+          candCandidate: record,
           repeats: config.canary.repeats,
           outTaskDir,
           worktreesDir,
@@ -823,6 +840,8 @@ function evaluateCandidate({
           candidateName: candidateSpec.name,
           baselineVariant: baselineExecVariant,
           candVariant: candExecVariant,
+          baselineCandidate,
+          candCandidate: record,
           repeats: config.repeats,
           outTaskDir: taskDir(archiveDir, candidateSpec.name, task.id),
           worktreesDir: taskWorktreesDir(archiveDir, candidateSpec.name, task.id),
@@ -911,6 +930,8 @@ function evaluateCandidate({
             candidateName: candidateSpec.name,
             baselineVariant: valBaselineExecVariant,
             candVariant: candExecVariant,
+            baselineCandidate: valBaselineCand,
+            candCandidate: record,
             repeats: config.validation.repeats,
             outTaskDir: validationTaskDir(archiveDir, candidateSpec.name, task.id),
             worktreesDir: stageWorktreesDir(archiveDir, 'validation', candidateSpec.name, task.id),
@@ -1065,6 +1086,8 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
       candidateName: targetId,
       baselineVariant: seedExecVariant,
       candVariant: targetExecVariant,
+      baselineCandidate: seedCandidate,
+      candCandidate: targetCandidate,
       repeats: holdout.repeats,
       outTaskDir: holdoutTaskDir(dir, targetId, task.id),
       worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),

@@ -498,12 +498,29 @@ function validateMutation(rawMutation, { baseDir }) {
   return out
 }
 
-function taskIdentityKey(task, project) {
+function taskSessionKey(task, project) {
   const storeKey = task.store
     ? (process.platform === 'win32' ? resolve(task.store).toLowerCase() : resolve(task.store))
     : ''
+  return JSON.stringify([project ?? '', storeKey, task.sessionId])
+}
+
+function taskPointKind(task) {
+  return task.at !== undefined ? 'at' : 'turn'
+}
+
+function recordPointKind(map, key, kind) {
+  let set = map.get(key)
+  if (!set) {
+    set = new Set()
+    map.set(key, set)
+  }
+  set.add(kind)
+}
+
+function taskIdentityKey(task, project) {
   const point = task.at !== undefined ? `at:${task.at}` : `turn:${task.turn}`
-  return JSON.stringify([project ?? '', storeKey, task.sessionId, point])
+  return JSON.stringify([taskSessionKey(task, project), point])
 }
 
 function validateValidation(rawValidation, { tasks, repeats, baseDir, project }) {
@@ -512,12 +529,18 @@ function validateValidation(rawValidation, { tasks, repeats, baseDir, project })
   const valTasks = validateTasks(rawValidation.tasks, { baseDir, label: 'validation.tasks' })
   const mainIds = new Set(tasks.map(t => t.id))
   const mainIdentities = new Set(tasks.map(t => taskIdentityKey(t, project)))
+  const mainPointKinds = new Map()
+  for (const t of tasks) recordPointKind(mainPointKinds, taskSessionKey(t, project), taskPointKind(t))
   for (const t of valTasks) {
     if (mainIds.has(t.id)) {
       throw new Error(`Invalid validation.tasks: task id "${t.id}" overlaps with campaign tasks`)
     }
     if (mainIdentities.has(taskIdentityKey(t, project))) {
       throw new Error(`Invalid validation.tasks: task "${t.id}" duplicates a campaign task identity (project/store/sessionId/at|turn)`)
+    }
+    const existingKinds = mainPointKinds.get(taskSessionKey(t, project))
+    if (existingKinds && [...existingKinds].some(k => k !== taskPointKind(t))) {
+      throw new Error(`Invalid validation.tasks: task "${t.id}" mixes "at" and "turn" checkpoints on the same session as a campaign task (sessionId="${t.sessionId}"); use matching checkpoint styles or distinct sessions`)
     }
   }
   const valRepeats = rawValidation.repeats !== undefined
@@ -559,14 +582,21 @@ export function validateHoldout(rawHoldout, { baseDir = process.cwd(), campaignT
   }
   const holdoutProject = obj.project !== undefined ? validateProjectName(obj.project) : project
   const holdoutTasks = validateTasks(obj.tasks, { baseDir: effectiveBase, label: 'holdout.tasks' })
-  const reservedIds = new Set([...campaignTasks.map(t => t.id), ...validationTasks.map(t => t.id)])
-  const reservedIdentities = new Set([...campaignTasks, ...validationTasks].map(t => taskIdentityKey(t, project)))
+  const reservedTasks = [...campaignTasks, ...validationTasks]
+  const reservedIds = new Set(reservedTasks.map(t => t.id))
+  const reservedIdentities = new Set(reservedTasks.map(t => taskIdentityKey(t, project)))
+  const reservedPointKinds = new Map()
+  for (const t of reservedTasks) recordPointKind(reservedPointKinds, taskSessionKey(t, project), taskPointKind(t))
   for (const t of holdoutTasks) {
     if (reservedIds.has(t.id)) {
       throw new Error(`Invalid holdout.tasks: task id "${t.id}" overlaps with campaign/validation tasks`)
     }
     if (reservedIdentities.has(taskIdentityKey(t, holdoutProject))) {
       throw new Error(`Invalid holdout.tasks: task "${t.id}" duplicates a campaign/validation task identity (project/store/sessionId/at|turn)`)
+    }
+    const existingKinds = reservedPointKinds.get(taskSessionKey(t, holdoutProject))
+    if (existingKinds && [...existingKinds].some(k => k !== taskPointKind(t))) {
+      throw new Error(`Invalid holdout.tasks: task "${t.id}" mixes "at" and "turn" checkpoints on the same session as a campaign/validation task (sessionId="${t.sessionId}"); use matching checkpoint styles or distinct sessions`)
     }
   }
   const holdoutRepeats = obj.repeats !== undefined

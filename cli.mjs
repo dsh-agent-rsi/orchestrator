@@ -13,9 +13,9 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   validate --config <FILE>
   discover (--id <SESSION_ID> [--project <NAME>] | --record <RECORD.json> | --project <NAME>) [--store <DIR>] [--strategy auto|before_delegation|task_start|before_failure|last_end] [--replay-bin <BIN>] [--replay-timeout-ms N]
-  run --config <FILE> --archive <DIR> [--resume] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  run --config <FILE> --archive <DIR> [--resume] [--include-internal-errors] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
-  status --archive <DIR>
+  status --archive <DIR> [--include-internal-errors]
   report --archive <DIR> [--out <FILE>]
   --json     Read one UTF-8 JSON request from stdin. See PROTOCOL.md.
   --version  Print version.
@@ -24,10 +24,19 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
 const ALLOWED_KEYS_BY_ACTION = {
   validate: new Set(['action', 'config']),
   discover: new Set(['action', 'id', 'record', 'project', 'store', 'strategy', 'replayBin', 'replayTimeoutMs']),
-  run: new Set(['action', 'config', 'archive', 'resume', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  run: new Set(['action', 'config', 'archive', 'resume', 'includeInternalErrors', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
   verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
-  status: new Set(['action', 'archive']),
+  status: new Set(['action', 'archive', 'includeInternalErrors']),
   report: new Set(['action', 'archive', 'out'])
+}
+
+function sanitizeCandidatesForCli(candidates, includeInternalErrors = false) {
+  if (includeInternalErrors || !Array.isArray(candidates)) return candidates
+  return candidates.map(c => {
+    if (!c || typeof c !== 'object' || !('internalError' in c)) return c
+    const { internalError: _internalError, ...rest } = c
+    return rest
+  })
 }
 
 function parsePositiveIntFlag(raw, flag) {
@@ -73,6 +82,8 @@ export function parseArgs(args) {
       case '--replay-timeout-ms': req.replayTimeoutMs = parsePositiveIntFlag(takeValue(rest, arg), arg); break
       case '--eval-timeout-ms': req.evalTimeoutMs = parsePositiveIntFlag(takeValue(rest, arg), arg); break
       case '--resume': req.resume = true; break
+      case '--include-internal-errors':
+      case '--debug': req.includeInternalErrors = true; break
       default: throw new Error(`Unknown option: ${arg}`)
     }
   }
@@ -94,6 +105,9 @@ export function invoke(rawInput, { tools } = {}) {
   }
   if (rawInput.evalTimeoutMs !== undefined && (!Number.isSafeInteger(rawInput.evalTimeoutMs) || rawInput.evalTimeoutMs < 1)) {
     throw new Error('Invalid evalTimeoutMs: expected positive integer')
+  }
+  if (rawInput.includeInternalErrors !== undefined && typeof rawInput.includeInternalErrors !== 'boolean') {
+    throw new Error('Invalid includeInternalErrors: expected boolean')
   }
 
   const activeTools = tools ?? createDefaultTools({
@@ -196,7 +210,8 @@ export function invoke(rawInput, { tools } = {}) {
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/orchestrator',
       action: 'run',
-      ...result
+      ...result,
+      candidates: sanitizeCandidatesForCli(result.candidates, Boolean(rawInput.includeInternalErrors))
     }
   }
 
@@ -233,7 +248,7 @@ export function invoke(rawInput, { tools } = {}) {
       budgetUsed: state.budgetUsed,
       candidateCount: state.candidates.length,
       ...(state.holdout !== undefined && { holdout: state.holdout }),
-      candidates: state.candidates
+      candidates: sanitizeCandidatesForCli(state.candidates, Boolean(rawInput.includeInternalErrors))
     }
   }
 

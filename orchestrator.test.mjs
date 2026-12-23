@@ -3226,6 +3226,191 @@ test('regression (0.3.1 review): nulled patchSnapshotRelPath, deleted variant, S
   }
 })
 
+test('regression (0.3.2): blocks mixed at/turn across splits, verifies snapshots per task replay, and strips internalError from run/status CLI by default', async () => {
+  const { invoke, parseArgs } = await import('./cli.mjs')
+  const { verifyHarnessSnapshot } = await import('./harness.mjs')
+  const dir = makeTempDir('dsh-orch-v032-')
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    const pluginPath = join(dir, 'p.mjs')
+    const patchPath = join(dir, 'patch.yml')
+    writeFileSync(specPath, 'version: 1\ntask: t\nevaluators: []\n')
+    writeFileSync(pluginPath, 'export const VER = "v1"\n')
+    writeFileSync(patchPath, '- insert:\n    - id: p\n      name: ./p.mjs\n')
+
+    // 1. Mixed turn vs at on same session across search/validation/holdout is rejected
+    const baseCfg = {
+      version: 1,
+      campaign: 'v032-mix',
+      tasks: [{ id: 'train', sessionId: 'same-sess', turn: 1, spec: specPath }],
+      candidates: [{ name: 'c1', variant: { system: 'x' } }]
+    }
+    assert.throws(
+      () => loadCampaignConfig({
+        ...baseCfg,
+        validation: { tasks: [{ id: 'val', sessionId: 'same-sess', at: 6, spec: specPath }] }
+      }),
+      /mixes "at" and "turn" checkpoints/
+    )
+    assert.throws(
+      () => loadCampaignConfig({
+        ...baseCfg,
+        holdout: { tasks: [{ id: 'test', sessionId: 'same-sess', at: 6, spec: specPath }] }
+      }),
+      /mixes "at" and "turn" checkpoints/
+    )
+    // Different turn or different project remains allowed
+    assert.doesNotThrow(() => loadCampaignConfig({
+      ...baseCfg,
+      holdout: { tasks: [{ id: 'test', sessionId: 'same-sess', turn: 2, spec: specPath }] }
+    }))
+    assert.doesNotThrow(() => loadCampaignConfig({
+      ...baseCfg,
+      project: 'proj-a',
+      holdout: { project: 'proj-b', tasks: [{ id: 'test', sessionId: 'same-sess', at: 6, spec: specPath }] }
+    }))
+
+    // 2. Dual-task campaign: mutating candidate snapshot during Task A stops immediately with harness_tampered (never runs Task B)
+    const dualCfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'v032-pertask-cand',
+      tasks: [
+        { id: 'tA', sessionId: 'sA', at: 0, spec: specPath },
+        { id: 'tB', sessionId: 'sB', at: 0, spec: specPath }
+      ],
+      seedVariant: { patch: patchPath, system: 'base' },
+      mutation: { freezeEvalSpecs: false },
+      candidates: [{ name: 'c1', variant: { system: 'cand' } }],
+      reports: { enabled: false }
+    })
+    const candArch = join(dir, 'arch-cand-tamper')
+    const candSeenTasks = []
+    const candRes = runCampaign(dualCfg, {
+      archiveDir: candArch,
+      tools: {
+        runReplayJson(req) {
+          candSeenTasks.push(req.id)
+          if (req.id === 'sA') {
+            const c1Snap = join(candArch, 'candidates', 'c1', 'harness')
+            const manifest = JSON.parse(readFileSync(join(c1Snap, 'manifest.json'), 'utf8'))
+            const pluginEntry = manifest.files.find(f => f.logicalPath.endsWith('p.mjs'))
+            writeFileSync(join(c1Snap, pluginEntry.snapshotRelPath), 'export const VER = "v2-tampered"\n')
+          }
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+        },
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+          : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+        runReader() {}
+      }
+    })
+    assert.equal(candRes.status, 'error')
+    assert.equal(candRes.stopReason, 'harness_tampered')
+    assert.deepEqual(candSeenTasks, ['sA'])
+    const candEvents = readFileSync(join(candArch, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(candEvents.some(e => e.event === 'harness_snapshot_violation'))
+
+    // Also verify baseline snapshot tamper during Task A halts before Task B
+    const baseArch = join(dir, 'arch-base-tamper')
+    const baseSeenTasks = []
+    const baseRes = runCampaign(dualCfg, {
+      archiveDir: baseArch,
+      tools: {
+        runReplayJson(req) {
+          baseSeenTasks.push(req.id)
+          if (req.id === 'sA') {
+            const seedSnap = join(baseArch, 'candidates', 'seed', 'harness')
+            const manifest = JSON.parse(readFileSync(join(seedSnap, 'manifest.json'), 'utf8'))
+            const pluginEntry = manifest.files.find(f => f.logicalPath.endsWith('p.mjs'))
+            writeFileSync(join(seedSnap, pluginEntry.snapshotRelPath), 'export const VER = "seed-tampered"\n')
+          }
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+        },
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+          : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+        runReader() {}
+      }
+    })
+    assert.equal(baseRes.status, 'error')
+    assert.equal(baseRes.stopReason, 'harness_tampered')
+    assert.deepEqual(baseSeenTasks, ['sA'])
+    assert.ok(verifyHarnessSnapshot(candRes.candidates.find(c => c.id === 'seed')))
+
+    // Tamper + throw inside runReplayJson must still report harness_tampered (not mask as plain error)
+    const throwArch = join(dir, 'arch-throw-tamper')
+    const throwRes = runCampaign(dualCfg, {
+      archiveDir: throwArch,
+      tools: {
+        runReplayJson(req) {
+          const c1Snap = join(throwArch, 'candidates', 'c1', 'harness')
+          const manifest = JSON.parse(readFileSync(join(c1Snap, 'manifest.json'), 'utf8'))
+          const pluginEntry = manifest.files.find(f => f.logicalPath.endsWith('p.mjs'))
+          writeFileSync(join(c1Snap, pluginEntry.snapshotRelPath), 'export const VER = "crash-tamper"\n')
+          throw new Error('replay crashed after tampering')
+        },
+        runEvalJson: req => req.action === 'compare'
+          ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+          : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+        runReader() {}
+      }
+    })
+    assert.equal(throwRes.status, 'error')
+    assert.equal(throwRes.stopReason, 'harness_tampered')
+
+    // 3. CLI run & status strip internalError by default; --debug / --include-internal-errors reveals it
+    const cliCfg = {
+      version: 1,
+      campaign: 'v032-cli-redact',
+      tasks: [{ id: 'train', sessionId: 'search-s1', turn: 1, spec: specPath }],
+      validation: {
+        tasks: [{ id: 'val', sessionId: 'val-secret-session-404', turn: 1, spec: specPath }],
+        repeats: 1
+      },
+      candidates: [{ name: 'c1', variant: { system: 'opt' } }],
+      reports: { enabled: false },
+      budget: { maxConsecutiveErrors: 5 }
+    }
+    const cliArch = join(dir, 'arch-cli-redact')
+    const cliTools = {
+      runReplayJson(req) {
+        if (req.id === 'val-secret-session-404') {
+          throw new Error('session "val-secret-session-404" not found')
+        }
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('c1', { passRate: 1, basePassRate: 0.5 }),
+      runReader() {}
+    }
+
+    const runDefault = invoke({ action: 'run', config: cliCfg, archive: cliArch }, { tools: cliTools })
+    assert.equal(JSON.stringify(runDefault).includes('val-secret-session-404'), false)
+    assert.equal(JSON.stringify(runDefault).includes('internalError'), false)
+
+    // Standalone verifyHoldout also rejects mixed at vs turn via reservedTasks
+    assert.throws(
+      () => verifyHoldout(cliArch, { tasks: [{ id: 'h-mix', sessionId: 'search-s1', at: 6, spec: specPath }] }, { candidateId: 'c1', tools: cliTools }),
+      /mixes "at" and "turn" checkpoints/
+    )
+
+    const statusDefault = invoke({ action: 'status', archive: cliArch })
+    assert.equal(JSON.stringify(statusDefault).includes('val-secret-session-404'), false)
+    assert.equal(JSON.stringify(statusDefault).includes('internalError'), false)
+
+    const parsedDebug = parseArgs(['status', '--archive', cliArch, '--debug'])
+    assert.equal(parsedDebug.includeInternalErrors, true)
+    assert.equal(parseArgs(['run', '--config', 'c.yaml', '--archive', cliArch, '--include-internal-errors']).includeInternalErrors, true)
+
+    const statusDebug = invoke(parsedDebug)
+    assert.match(statusDebug.candidates.find(c => c.id === 'c1').internalError, /val-secret-session-404/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
 
 
 
