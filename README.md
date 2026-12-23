@@ -21,9 +21,9 @@
 
 # DSH Orchestrator
 
-Orchestrate evolutionary Recursive Self-Improvement (RSI) campaigns across [`@dsh-agent-rsi/replay`](https://github.com/dsh-agent-rsi/replay), [`@dsh-agent-rsi/eval`](https://github.com/dsh-agent-rsi/eval), and [`@dsh-agent-rsi/reader`](https://github.com/dsh-agent-rsi/reader) using strict JSON v1 contracts.
+**Programmable experimental orchestration, candidate management, and evolutionary execution infrastructure** for [DSH Agent RSI](https://github.com/dsh-agent-rsi) — built strictly over public JSON v1 contracts ([Design Philosophy](https://dsh-agent-rsi.github.io/introduction/design-philosophy.html) · [Autonomous Researcher Guide](https://dsh-agent-rsi.github.io/agent-integration/autonomous-researcher-guide.html)).
 
-Replay runs controlled forks, Eval decides whether a variant passed, and Reader renders human-reviewable reports. Orchestrator closes the loop — managing candidate lineage, multi-agent target discovery, strict admission gates, Pareto frontier tracking, and resumable filesystem archiving.
+Replay runs controlled forks, Eval decides whether a variant passed, and Reader renders reviewable reports. Orchestrator provides reusable campaign mechanics — candidate lineage, multi-agent target discovery, strict admission gates, Pareto/UCB strategies, immutable snapshots, and resumable filesystem archiving. **Built-in strategies are optional defaults and baselines, not the sole research decision center**: external AI agents can plug in as `proposer.command` (**Mode A**) or drive the entire toolchain directly (**Mode B**).
 
 > Zero private imports from sibling packages and only one runtime dependency (`yaml`). All cross-tool calls go through the public JSON v1 CLIs. Missing or `null` metrics evaluate to `inconclusive` and never falsely dominate the Pareto frontier.
 

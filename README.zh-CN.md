@@ -21,9 +21,9 @@
 
 # DSH Orchestrator
 
-基于 [`@dsh-agent-rsi/replay`](https://github.com/dsh-agent-rsi/replay)、[`@dsh-agent-rsi/eval`](https://github.com/dsh-agent-rsi/eval) 和 [`@dsh-agent-rsi/reader`](https://github.com/dsh-agent-rsi/reader) 公共 JSON v1 协议的轻量级演化式 RSI 编排器、文件系统 Archive 与多代理节点调度器。
+[DSH Agent RSI](https://github.com/dsh-agent-rsi)（AI-first、Agent-native 递归自我改进实验基础设施）的**可编程实验编排、候选管理与进化执行基础设施**，严格基于公共 JSON v1 协议（[设计理念](https://dsh-agent-rsi.github.io/zh-CN/introduction/design-philosophy.html) · [自主研究智能体指南](https://dsh-agent-rsi.github.io/zh-CN/agent-integration/autonomous-researcher-guide.html)）。
 
-Replay 负责受控分叉执行，Eval 负责判断变体是否通过，Reader 负责生成人类可读报告；Orchestrator 把三者串成闭环——统一管理候选血统、多代理节点发现、严格准入门禁、Pareto 前沿追踪与可断点续跑的磁盘归档。
+Replay 负责受控分叉执行，Eval 负责判断变体是否通过，Reader 负责生成审查报告；Orchestrator 提供候选血统、多代理节点发现、严格准入门禁、Pareto/UCB 策略、不可变快照与可续跑归档。**内置搜索与筛选策略是可选的默认工具与实验基线，而非唯一的研究决策中心**：外部前沿 Agent 既可作为 `proposer.command` 接入现有循环（**Mode A**），也可直接操控整条工具链（**Mode B**）。
 
 > 不依赖兄弟仓库的任何私有内部模块，仅包含一个运行时依赖（`yaml`）。所有跨工具调用均通过公开 JSON v1 CLI 完成；缺失/`null` 指标一律判定为 `inconclusive`，绝不会虚假支配 Pareto 前沿。
 
