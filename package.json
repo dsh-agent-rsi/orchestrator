@@ -1,6 +1,6 @@
 {
   "name": "@dsh-agent-rsi/orchestrator",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Evolutionary RSI orchestrator, filesystem archive, and multi-agent node scheduler over DSH Replay, Eval, and Reader JSON v1.",
   "type": "module",
   "main": "./index.mjs",

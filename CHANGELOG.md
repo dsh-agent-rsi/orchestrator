@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-23
+
+### Added
+- L0 deterministic `preflight` pre-gate in `campaign.yaml` (`failFast`, `checks[]` with `when: "always" | "has_patch"`, `format: "exit_code" | "json"`, `cwd`, `timeoutMs`, `env`), passing context atomically via `candidates/<id>/preflight-input.json` and `DSH_RSI_PREFLIGHT_INPUT` (zero stdin `EPIPE` risk, zero LLM replay calls on failure), classifying timeouts and non-zero exits as candidate `fail` while mapping spawn failures, signal kills, shell `126`/`127`/`9009`, and malformed JSON to operational `error`.
+- L1 small-sample `canary` fast-fail stage in `campaign.yaml` (`tasks`, `repeats`, independent `admission` defaults, optional `aggregateConfig`), rejecting decisively regressing candidates before full L2 execution while promoting `admitted` and `inconclusive` candidates, reusing L1 task results and worktrees in L2 when `canary.repeats === repeats` (zero duplicate replays), and keeping `seed.metrics` strictly isolated from partial canary baselines.
+- Enriched `proposer-input.json` history, `events.jsonl` (`preflight_completed`, `canary_completed`), `validate` output, and `summary.md` (`Stage` column when tiered gating is active), while preserving bit-identical `configHash` and legacy archive structure (aside from the `consecutiveErrors` accounting fix below) when `preflight` and `canary` are omitted.
+
+### Fixed
+- Aligned `consecutiveErrors` accounting across all evaluation stages so an L2 `admission.status === "error"` verdict increments `consecutiveErrors` instead of resetting it to `0`.
+
 ## [0.2.1] - 2026-12-23
 
 ### Added

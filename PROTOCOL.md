@@ -30,12 +30,23 @@ Unknown keys are rejected.
 - `baselineMode`: `"seed" | "parent"` (default `"seed"`)
 - `admission`: `{ mode?: "pass" | "improve_or_maintain" | "pareto_non_dominated", requireAggregatePass?: boolean, minPassRate?, maxTreeSteps?, maxTreeOutputTokens? }`
 - `aggregateConfig`: optional file path or inline `dsh-eval aggregate` config object
+- `preflight`: optional L0 deterministic pre-gate (0 LLM tokens; omitted from `configHash` when unset): `{ failFast?: boolean (default true), checks: [{ name, command, cwd?, timeoutMs? (1..3600000, default 60000), env?, when?: "always" | "has_patch" (default "always"), format?: "exit_code" | "json" (default "exit_code") }] }` (1–32 checks). Array-form `command` (e.g., `["node", "scripts/check-patch.mjs"]`) is recommended across platforms; relative `command[0]` containing a path separator resolves against `cwd` (default: campaign `baseDir`). String commands run under `/bin/sh` (POSIX) or `cmd.exe` (Windows).
+- `canary`: optional L1 small-sample fast-fail stage (omitted from `configHash` when unset): `{ tasks?: string[], repeats?: 1..repeats (default 1), admission?, aggregateConfig? }`. Must select fewer tasks than `tasks` or fewer repeats than `repeats`. `canary.admission` uses independent defaults (`{ mode: "improve_or_maintain", requireAggregatePass: false }`) and does not implicitly inherit top-level `admission` or `aggregateConfig`. Only decisive `rejected` halts early before L2 (`admitted` and `inconclusive` promote to L2; `error` increments `consecutiveErrors`). When `canary.repeats === repeats`, promoted canary task results and worktrees are reused directly in L2 with zero duplicate replays (note: conditioning L2 on L1 success introduces optional-stopping bias proportional to K/N in exchange for replay cost savings); when `canary.repeats < repeats`, L1 runs under `canary/tasks/` and L2 runs full paired `repeats` across all tasks. Partial canary baselines never populate `seed.metrics`.
 - `reports`: `{ enabled?: boolean, formats?: ("html" | "md")[] }` (default `{ enabled: true, formats: ["html", "md"] }`)
-- `budget`: `{ maxRounds?, maxCandidates?, maxReplayCalls?, maxConsecutiveErrors? }`
+- `budget`: `{ maxRounds?, maxCandidates?, maxReplayCalls?, maxConsecutiveErrors? }`. Before each candidate, orchestrator reserves `maxReplayCallsPerCandidate(config)` (`tasks.length`, or `canary.tasks.length + tasks.length` when `canary.repeats < repeats`) so `budgetUsed.replayCalls` never exceeds `maxReplayCalls`.
+
+## L0 Preflight Check Contract
+
+- Context JSON is written atomically to `candidates/<id>/preflight-input.json` and passed via `DSH_RSI_PREFLIGHT_INPUT` (stdin is closed to avoid `EPIPE` on large prompts).
+- Convenience env vars set per check (overridable by `check.env`): `DSH_RSI_PREFLIGHT_INPUT`, `DSH_RSI_CAMPAIGN`, `DSH_RSI_CANDIDATE_ID`, `DSH_RSI_CHECK_NAME`, `DSH_RSI_CANDIDATE_DIR`, `DSH_RSI_BASE_DIR`, `DSH_RSI_ARCHIVE_DIR`, optional `DSH_RSI_PROJECT`, and optional `DSH_RSI_VARIANT_PATCH` (removed from child env when unset).
+- **Fail vs. Error**:
+  - `fail` (terminal candidate rejection, `stage: "preflight"`, `consecutiveErrors = 0`, 0 `replayCalls`): non-zero exit in `exit_code` mode, `status: "fail"` in `json` mode, or `timeoutMs` expiration (catches ReDoS / infinite loops).
+  - `error` (operational failure, `consecutiveErrors += 1`; static candidates retry automatically on `--resume`): spawn failures (`ENOENT`/`EACCES`), signal kills (`status === null`), shell execution errors (`126`/`127` on POSIX, `9009` on Windows), malformed JSON or invalid status in `json` mode, or non-zero exit with `status: "pass"`.
+  - When `failFast: false`, `fail` dominates `error`. Optional `json` `metrics` retains finite primitive values only.
 
 ## External Proposer Contract
 
-- **Stdin**: `{ schemaVersion: 1, producer, campaign, project?, round, maxProposals, config, parent, frontierIds, bestCandidateId, tasks, history }`
+- **Stdin**: `{ schemaVersion: 1, producer, campaign, project?, round, maxProposals, config, parent, frontierIds, bestCandidateId, tasks, history }` (`history[]` includes optional `stage`, `preflight`, and `canary` summaries when tiered gating is active)
 - **Stdout**: `{ proposals: [{ name, hypothesis?, variant }], stop?: boolean, reason?: string }`
 - Candidate names cannot be `"baseline"`. `prompt` and `inject` are mutually exclusive.
 
@@ -50,6 +61,13 @@ Unknown keys are rejected.
     <hash>/
   candidates/<id>/
     candidate.json
+    preflight-input.json
+    preflight.json
+    canary/
+      eval-aggregate.json
+      tasks/<taskId>/
+        replay-compare.json
+        eval-compare.json
     eval-aggregate.json
     tasks/<taskId>/
       replay-compare.json
@@ -62,4 +80,4 @@ Unknown keys are rejected.
     proposer-output.json
 ```
 
-`<hash>` is `sha256(JSON.stringify([candidateId, taskId])).slice(0, 12)`. Each arm's checkout path is recorded in `tasks/<taskId>/replay-compare.json`.
+`<hash>` is `sha256(JSON.stringify([candidateId, taskId])).slice(0, 12)` for L2 / reused L1 tasks, or `sha256(JSON.stringify([candidateId, "canary", taskId])).slice(0, 12)` for separate-repeat L1 tasks. Each arm's checkout path is recorded in `replay-compare.json`.

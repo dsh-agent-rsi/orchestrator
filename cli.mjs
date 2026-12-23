@@ -115,6 +115,13 @@ export function invoke(rawInput, { tools } = {}) {
       taskCount: loaded.config.tasks.length,
       candidateCount: loaded.config.candidates.length,
       hasProposer: Boolean(loaded.config.proposer),
+      ...(loaded.config.preflight !== undefined && { preflightCheckCount: loaded.config.preflight.checks.length }),
+      ...(loaded.config.canary !== undefined && {
+        canary: {
+          taskCount: loaded.config.canary.tasks.length,
+          repeats: loaded.config.canary.repeats
+        }
+      }),
       selectionPolicy: loaded.config.selectionPolicy,
       baselineMode: loaded.config.baselineMode,
       budget: loaded.config.budget

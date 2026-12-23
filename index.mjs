@@ -2,7 +2,10 @@ export {
   ACTIONS,
   ADMISSION_MODES,
   BASELINE_MODES,
+  CANDIDATE_STAGES,
   CANDIDATE_STATUSES,
+  PREFLIGHT_FORMATS,
+  PREFLIGHT_WHEN,
   PROJECT_ID_RE,
   REPORT_FORMATS,
   SELECTION_POLICIES,
@@ -11,12 +14,13 @@ export {
   VARIANT_FIELDS,
   hashObject,
   loadCampaignConfig,
+  maxReplayCallsPerCandidate,
   validateCampaignConfig,
   validateCandidateName,
   validateProjectName,
   validateVariant
 } from './config.mjs'
-export { createDefaultTools, resolveToolBins, runEvalJson, runProposer, runReader, runReplayJson } from './tools.mjs'
+export { createDefaultTools, resolveToolBins, runEvalJson, runPreflightCheck, runProposer, runReader, runReplayJson } from './tools.mjs'
 export {
   compareParetoPair,
   computeParetoFrontier,

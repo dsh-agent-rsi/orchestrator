@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  CANDIDATE_STAGES,
+  PREFLIGHT_FORMATS,
+  PREFLIGHT_WHEN,
   admitCandidate,
   compareParetoPair,
   computeParetoFrontier,
@@ -13,7 +16,9 @@ import {
   discoverTargets,
   extractCandidateMetrics,
   loadCampaignConfig,
+  maxReplayCallsPerCandidate,
   runCampaign,
+  runPreflightCheck,
   runProposer,
   selectParent
 } from './index.mjs'
@@ -1359,6 +1364,595 @@ test('integration (no dsh): project propagates end-to-end through real eval, rea
   } finally {
     if (prevProjectsDir === undefined) delete process.env.DSH_REPLAY_PROJECTS_DIR
     else process.env.DSH_REPLAY_PROJECTS_DIR = prevProjectsDir
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('preflight and canary config validation preserves configHash when omitted and enforces strict schema rules (hermetic)', async () => {
+  const { invoke } = await import('./cli.mjs')
+  const dir = makeTempDir('dsh-orch-tier-cfg-')
+  try {
+    assert.deepEqual(CANDIDATE_STAGES, ['preflight', 'canary', 'full'])
+    assert.deepEqual(PREFLIGHT_WHEN, ['always', 'has_patch'])
+    assert.deepEqual(PREFLIGHT_FORMATS, ['exit_code', 'json'])
+
+    const baseCfg = {
+      version: 1,
+      campaign: 'tiered-cfg',
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') },
+        { id: 't2', sessionId: 's2', at: 0, spec: join(dir, 'eval.yaml') },
+        { id: 't3', sessionId: 's3', at: 0, spec: join(dir, 'eval.yaml') }
+      ],
+      repeats: 3,
+      admission: { mode: 'pass', requireAggregatePass: true, maxTreeSteps: 10 },
+      candidates: [{ name: 'c1', variant: { inject: 'v1' } }]
+    }
+
+    const plain = loadCampaignConfig(baseCfg)
+    const nullTiered = loadCampaignConfig({ ...baseCfg, preflight: null, canary: null })
+    assert.equal(plain.configHash, nullTiered.configHash)
+    assert.equal('preflight' in plain.config, false)
+    assert.equal('canary' in plain.config, false)
+    assert.equal(maxReplayCallsPerCandidate(plain.config), 3)
+
+    // validate CLI omits preflightCheckCount/canary when unset
+    const plainVal = invoke({ action: 'validate', config: baseCfg })
+    assert.equal('preflightCheckCount' in plainVal, false)
+    assert.equal('canary' in plainVal, false)
+
+    // Valid preflight + canary (separate repeats)
+    const tieredCfg = {
+      ...baseCfg,
+      preflight: {
+        failFast: false,
+        checks: [
+          { name: 'lint', command: ['scripts/lint.mjs', '--strict'], cwd: join(dir, 'sub'), when: 'has_patch', format: 'json', timeoutMs: 5000 }
+        ]
+      },
+      canary: {
+        tasks: ['t2', 't1'],
+        repeats: 1
+      }
+    }
+    const loaded = loadCampaignConfig(tieredCfg)
+    assert.notEqual(loaded.configHash, plain.configHash)
+    // Relative argv[0] with path separator resolves against check.cwd
+    assert.equal(loaded.config.preflight.checks[0].command[0], resolve(join(dir, 'sub'), 'scripts/lint.mjs'))
+    // canary.admission uses independent defaults, NOT inherited from top-level admission
+    assert.deepEqual(loaded.config.canary.admission, { mode: 'improve_or_maintain', requireAggregatePass: false })
+    assert.equal(loaded.config.canary.aggregateConfig, null)
+    // Separate repeats reserves canary + full
+    assert.equal(maxReplayCallsPerCandidate(loaded.config), 2 + 3)
+
+    // Reuse repeats reserves only full tasks count
+    const reuseLoaded = loadCampaignConfig({ ...baseCfg, canary: { tasks: ['t1'], repeats: 3 } })
+    assert.equal(maxReplayCallsPerCandidate(reuseLoaded.config), 3)
+
+    // All tasks with fewer repeats is allowed
+    const allTasksLowerRepeats = loadCampaignConfig({ ...baseCfg, canary: { repeats: 1 } })
+    assert.deepEqual(allTasksLowerRepeats.config.canary.tasks, ['t1', 't2', 't3'])
+    assert.equal(maxReplayCallsPerCandidate(allTasksLowerRepeats.config), 6)
+
+    // validate CLI reports preflightCheckCount and canary summary when set
+    const tieredVal = invoke({ action: 'validate', config: tieredCfg })
+    assert.equal(tieredVal.preflightCheckCount, 1)
+    assert.deepEqual(tieredVal.canary, { taskCount: 2, repeats: 1 })
+
+    // Invalid preflight cases
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, preflight: { checks: [] } }), /non-empty array/)
+    assert.throws(() => loadCampaignConfig({
+      ...baseCfg,
+      preflight: { checks: [{ name: 'a', command: ['node', '-v'], when: 'patch_changed' }] }
+    }), /Invalid preflight\.checks\[0\]\.when/)
+    assert.throws(() => loadCampaignConfig({
+      ...baseCfg,
+      preflight: { checks: [{ name: 'a', command: ['node', '-v'] }, { name: 'a', command: ['node', '-v'] }] }
+    }), /Duplicate preflight check name/)
+    assert.throws(() => loadCampaignConfig({
+      ...baseCfg,
+      preflight: { checks: [{ name: 'a', command: ['node', '-v'], format: 'yaml' }] }
+    }), /Invalid preflight\.checks\[0\]\.format/)
+
+    // Invalid canary cases
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, canary: { tasks: ['unknown'] } }), /unknown task id/)
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, canary: { tasks: ['t1', 't1'] } }), /Duplicate canary task id/)
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, canary: { tasks: ['t1'], repeats: 4 } }), /cannot exceed campaign repeats/)
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, canary: { tasks: ['t1', 't2', 't3'], repeats: 3 } }), /fewer tasks.*fewer repeats/)
+    assert.throws(() => loadCampaignConfig({ ...baseCfg, repeats: 1, canary: {} }), /fewer tasks.*fewer repeats/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('L0 preflight executes checks via DSH_RSI_PREFLIGHT_INPUT, separates fail vs error, avoids EPIPE, and feeds proposer history (hermetic)', () => {
+  const dir = makeTempDir('dsh-orch-preflight-')
+  const prevPatchEnv = process.env.DSH_RSI_VARIANT_PATCH
+  try {
+    // Pollute parent env to prove unset variant.patch clears DSH_RSI_VARIANT_PATCH
+    process.env.DSH_RSI_VARIANT_PATCH = '/stale/parent/patch.mjs'
+
+    const scriptsDir = join(dir, 'scripts')
+    mkdirSync(scriptsDir, { recursive: true })
+    const goodPatch = join(dir, 'good-patch.mjs')
+    const badPatch = join(dir, 'bad-patch.mjs')
+    writeFileSync(goodPatch, 'export const ok = true\n', 'utf8')
+    writeFileSync(badPatch, 'export const ok = false\n', 'utf8')
+
+    // Check 1 (json): reads DSH_RSI_PREFLIGHT_INPUT, verifies env isolation, inspects patch content
+    const jsonCheckScript = join(scriptsDir, 'check-json.mjs')
+    writeFileSync(jsonCheckScript, [
+      'import { readFileSync } from "node:fs"',
+      'const input = JSON.parse(readFileSync(process.env.DSH_RSI_PREFLIGHT_INPUT, "utf8"))',
+      'const hasPatch = Boolean(input.candidate.variant.patch)',
+      'if (!hasPatch && process.env.DSH_RSI_VARIANT_PATCH !== undefined) {',
+      '  console.log(JSON.stringify({ status: "error", reason: "leaked DSH_RSI_VARIANT_PATCH" }))',
+      '  process.exit(1)',
+      '}',
+      'if (input.candidate.variant.patch && input.candidate.variant.patch.endsWith("bad-patch.mjs")) {',
+      '  console.log(JSON.stringify({ status: "fail", reason: "regex benchmark regressed (420ms > 100ms)", metrics: { regexMs: 420, nested: { ignored: true } } }))',
+      '  process.exit(1)',
+      '}',
+      'console.log(JSON.stringify({ status: "pass", reason: "ok", metrics: { regexMs: 18, compressedBytes: 512, bad: [1, 2] } }))'
+    ].join('\n'), 'utf8')
+
+    // Check 2 (exit_code): ignores stdin completely even with >300 KiB prompt in preflight-input.json
+    const exitCheckScript = join(scriptsDir, 'check-exit.mjs')
+    writeFileSync(exitCheckScript, [
+      'if (!process.env.DSH_RSI_VARIANT_PATCH) { console.error("missing patch env"); process.exit(2) }',
+      'process.exit(0)'
+    ].join('\n'), 'utf8')
+
+    // Direct unit checks on runPreflightCheck edge cases
+    const hugeCtx = {
+      campaign: 'edge',
+      candidate: { id: 'c-huge', variant: { system: 'X'.repeat(350 * 1024), patch: goodPatch } },
+      paths: { baseDir: dir, archiveDir: dir, candidateDir: dir }
+    }
+    const hugeInputFile = join(dir, 'huge-input.json')
+    writeFileSync(hugeInputFile, JSON.stringify(hugeCtx), 'utf8')
+    const hugeRes = runPreflightCheck(hugeCtx, {
+      name: 'no-epipe',
+      command: [process.execPath, exitCheckScript],
+      cwd: dir,
+      format: 'exit_code'
+    }, { inputFile: hugeInputFile })
+    assert.equal(hugeRes.status, 'pass')
+
+    // Timeout (ReDoS / infinite loop) classifies as candidate fail, not infra error
+    const timeoutRes = runPreflightCheck(hugeCtx, {
+      name: 'redos-timeout',
+      command: [process.execPath, '-e', 'setTimeout(() => {}, 5000)'],
+      cwd: dir,
+      timeoutMs: 120,
+      format: 'exit_code'
+    }, { inputFile: hugeInputFile })
+    assert.equal(timeoutRes.status, 'fail')
+    assert.match(timeoutRes.reason, /timed out/)
+
+    // Missing executable (array ENOENT) classifies as error
+    const enoentRes = runPreflightCheck(hugeCtx, {
+      name: 'missing-bin',
+      command: ['definitely-nonexistent-binary-xyz-9999'],
+      cwd: dir,
+      format: 'exit_code'
+    }, { inputFile: hugeInputFile })
+    assert.equal(enoentRes.status, 'error')
+    assert.match(enoentRes.reason, /not found/i)
+
+    // Shell command-not-found (POSIX 127 / Windows 9009) and POSIX 126 classify as error, not silent candidate fail
+    const shellMissing = runPreflightCheck(hugeCtx, {
+      name: 'shell-missing',
+      command: 'definitely-nonexistent-shell-cmd-xyz-9999',
+      cwd: dir,
+      format: 'exit_code'
+    }, { inputFile: hugeInputFile })
+    assert.equal(shellMissing.status, 'error')
+    if (process.platform !== 'win32') {
+      const shell126 = runPreflightCheck(hugeCtx, {
+        name: 'shell-126',
+        command: 'exit 126',
+        cwd: dir,
+        format: 'exit_code'
+      }, { inputFile: hugeInputFile })
+      assert.equal(shell126.status, 'error')
+    }
+
+    // JSON mode: non-zero exit with status="pass" fails closed as error; malformed JSON -> error
+    const badPassJson = runPreflightCheck(hugeCtx, {
+      name: 'contradictory-pass',
+      command: [process.execPath, '-e', 'console.log(JSON.stringify({status:"pass"})); process.exit(1)'],
+      cwd: dir,
+      format: 'json'
+    }, { inputFile: hugeInputFile })
+    assert.equal(badPassJson.status, 'error')
+    assert.match(badPassJson.reason, /despite status="pass"/)
+
+    const malformedJson = runPreflightCheck(hugeCtx, {
+      name: 'bad-json',
+      command: [process.execPath, '-e', 'console.log("not-json")'],
+      cwd: dir,
+      format: 'json'
+    }, { inputFile: hugeInputFile })
+    assert.equal(malformedJson.status, 'error')
+
+    // Regression: json reason and string metrics are bounded (prevents state.json / proposer-input bloat)
+    const bloatedJson = runPreflightCheck(hugeCtx, {
+      name: 'bloated-json',
+      command: [process.execPath, '-e', 'const m = { blob: "y".repeat(2000) }; for (let i = 0; i < 40; i++) m["k" + i] = i; console.log(JSON.stringify({ status: "fail", reason: "x".repeat(2000), metrics: m }))'],
+      cwd: dir,
+      format: 'json'
+    }, { inputFile: hugeInputFile })
+    assert.equal(bloatedJson.status, 'fail')
+    assert.ok(bloatedJson.reason.length <= 503)
+    assert.ok(bloatedJson.metrics.blob.length <= 259)
+    assert.equal(Object.keys(bloatedJson.metrics).length, 32)
+
+    // Campaign run: static bad-patch fails L0 (0 replayCalls), no-patch skips has_patch and passes L0,
+    // then proposer receives preflight failure + metrics in history and proposes good-patch!
+    const proposerScript = join(scriptsDir, 'proposer.mjs')
+    const seenHistoryFile = join(dir, 'seen-history.json')
+    writeFileSync(proposerScript, [
+      'import { readFileSync, writeFileSync } from "node:fs"',
+      'const input = JSON.parse(readFileSync(0, "utf8"))',
+      `writeFileSync(${JSON.stringify(seenHistoryFile)}, JSON.stringify(input.history, null, 2))`,
+      `console.log(JSON.stringify({ proposals: [{ name: "prop-good", hypothesis: "fix regex", variant: { patch: ${JSON.stringify(goodPatch)} } }] }))`
+    ].join('\n'), 'utf8')
+
+    const campaignPath = join(dir, 'campaign.yaml')
+    writeFileSync(campaignPath, JSON.stringify({
+      version: 1,
+      campaign: 'l0-camp',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') }],
+      candidates: [
+        { name: 'bad-l0', variant: { patch: badPatch } },
+        { name: 'no-patch-ok', variant: { inject: 'skip has_patch check' } }
+      ],
+      proposer: {
+        command: [process.execPath, proposerScript],
+        maxProposalsPerRound: 1
+      },
+      preflight: {
+        failFast: true,
+        checks: [
+          { name: 'json-check', command: [process.execPath, 'scripts/check-json.mjs'], when: 'always', format: 'json' },
+          { name: 'patch-only', command: [process.execPath, 'scripts/check-exit.mjs'], when: 'has_patch', format: 'exit_code' }
+        ]
+      },
+      reports: { enabled: false },
+      budget: { maxRounds: 1, maxCandidates: 5, maxReplayCalls: 10, maxConsecutiveErrors: 2 }
+    }), 'utf8')
+
+    const loaded = loadCampaignConfig(campaignPath)
+    // Missing tools.runPreflightCheck fails once at campaign start
+    assert.throws(() => runCampaign(loaded, {
+      archiveDir: join(dir, 'arch-missing-tool'),
+      tools: { runReplayJson: () => {}, runEvalJson: () => {}, runReader: () => {}, runProposer: () => {} }
+    }), /tools\.runPreflightCheck is not provided/)
+
+    let replayCalls = 0
+    const fakeTools = {
+      runPreflightCheck,
+      runProposer,
+      runReplayJson(req) {
+        replayCalls += 1
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', arms: [] }
+        const candName = req.result?.arms ? 'x' : undefined
+        void candName
+        // Determine candidate name from archive/last call via replayCalls order: no-patch-ok, then prop-good
+        const name = replayCalls === 1 ? 'no-patch-ok' : 'prop-good'
+        return makeFakeAggregate(name, { passRate: 1, treeSteps: 2, treeOutputTokens: 100 })
+      },
+      runReader() {}
+    }
+
+    const archiveDir = join(dir, 'archive')
+    const res = runCampaign(loaded, { archiveDir, tools: fakeTools })
+    assert.equal(res.status, 'completed')
+    // bad-l0 burned 0 replay calls; only no-patch-ok and prop-good ran replay!
+    assert.equal(res.budgetUsed.replayCalls, 2)
+    assert.equal(replayCalls, 2)
+
+    const badRec = res.candidates.find(c => c.id === 'bad-l0')
+    assert.equal(badRec.status, 'rejected')
+    assert.equal(badRec.stage, 'preflight')
+    assert.equal(badRec.metrics, null)
+    assert.match(badRec.reason, /regex benchmark regressed/)
+    assert.deepEqual(badRec.preflight.checks[0].metrics, { regexMs: 420 })
+    // failFast stopped before patch-only check
+    assert.equal(badRec.preflight.checks.length, 1)
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'bad-l0', 'preflight-input.json')))
+    assert.ok(existsSync(join(archiveDir, 'candidates', 'bad-l0', 'preflight.json')))
+
+    const noPatchRec = res.candidates.find(c => c.id === 'no-patch-ok')
+    assert.equal(noPatchRec.status, 'admitted')
+    assert.equal(noPatchRec.stage, 'full')
+    assert.equal(noPatchRec.preflight.skipped, 1)
+    assert.equal(noPatchRec.preflight.passed, 1)
+
+    const propGoodRec = res.candidates.find(c => c.id === 'prop-good')
+    assert.equal(propGoodRec.status, 'admitted')
+    assert.equal(propGoodRec.stage, 'full')
+    assert.equal(propGoodRec.preflight.passed, 2)
+    assert.deepEqual(propGoodRec.preflight.checks[0].metrics, { regexMs: 18, compressedBytes: 512 })
+
+    // Proposer saw bad-l0's preflight rejection and metrics in history
+    const seenHistory = JSON.parse(readFileSync(seenHistoryFile, 'utf8'))
+    const histBad = seenHistory.find(h => h.id === 'bad-l0')
+    assert.equal(histBad.stage, 'preflight')
+    assert.equal(histBad.preflight.status, 'fail')
+    assert.equal(histBad.preflight.checks[0].metrics.regexMs, 420)
+
+    // failFast: false -> fail dominates error (candidate rejected, consecutiveErrors = 0)
+    const ffLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'ff-dominates',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') }],
+      candidates: [{ name: 'c-ff', variant: { inject: 'x' } }],
+      preflight: {
+        failFast: false,
+        checks: [
+          { name: 'err-first', command: ['nonexistent-bin-xyz-9999'] },
+          { name: 'fail-second', command: [process.execPath, '-e', 'process.exit(1)'] }
+        ]
+      },
+      reports: { enabled: false }
+    })
+    const ffRes = runCampaign(ffLoaded, { archiveDir: join(dir, 'arch-ff'), tools: fakeTools })
+    assert.equal(ffRes.candidates.find(c => c.id === 'c-ff').status, 'rejected')
+    assert.equal(ffRes.budgetUsed.consecutiveErrors, 0)
+  } finally {
+    if (prevPatchEnv === undefined) delete process.env.DSH_RSI_VARIANT_PATCH
+    else process.env.DSH_RSI_VARIANT_PATCH = prevPatchEnv
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('L1 canary fast-fails on rejection, promotes inconclusive, reuses L1 tasks/worktrees at full repeats, separates lower repeats, and isolates seed.metrics (hermetic)', () => {
+  const dir = makeTempDir('dsh-orch-canary-')
+  try {
+    // 1. Reuse path: canary.repeats === config.repeats (1), 3 tasks, canary = ['t1']
+    const reuseLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'canary-reuse',
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') },
+        { id: 't2', sessionId: 's2', at: 0, spec: join(dir, 'eval.yaml') },
+        { id: 't3', sessionId: 's3', at: 0, spec: join(dir, 'eval.yaml') }
+      ],
+      repeats: 1,
+      canary: {
+        tasks: ['t1'],
+        repeats: 1,
+        admission: { mode: 'pareto_non_dominated' }
+      },
+      candidates: [
+        { name: 'bad-canary', variant: { inject: 'regress' } },
+        { name: 'inc-canary', variant: { inject: 'missing-tree' } },
+        { name: 'good-canary', variant: { inject: 'win' } }
+      ],
+      reports: { enabled: false }
+    })
+
+    const reuseReplayLog = []
+    const sentinelPaths = new Map()
+    const reuseTools = {
+      runReplayJson(req) {
+        const candName = req.variants[1].name
+        reuseReplayLog.push({ candName, sessionId: req.id, repeats: req.repeats, out: req.out })
+        // Write a sentinel file inside worktree checkout so we can prove L2 never deletes reused worktrees
+        if (candName === 'inc-canary' && req.id === 's1') {
+          mkdirSync(req.out, { recursive: true })
+          const sentinel = join(req.out, 'l1-reused.txt')
+          writeFileSync(sentinel, 'keep-me', 'utf8')
+          sentinelPaths.set('inc-canary:s1', sentinel)
+        }
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, out: req.out, arms: [{ name: 'baseline' }, { name: candName }] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          const candName = req.result.arms[1].name
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', candName, sessionId: req.result.parent }
+        }
+        // aggregate: single task (canary) vs multi-task (full L2)
+        const isMulti = Array.isArray(req.result?.tasks)
+        const candName = isMulti ? req.result.tasks[0].candName : req.result.candName
+        if (!isMulti) {
+          // Canary aggregate (1 task)
+          if (candName === 'bad-canary') {
+            return makeFakeAggregate(candName, {
+              passRate: 0, treeSteps: 10, treeOutputTokens: 500,
+              basePassRate: 1, baseTreeSteps: 2, baseTreeOutputTokens: 100
+            })
+          }
+          if (candName === 'inc-canary') {
+            // Missing treeSteps -> Pareto incomparable -> inconclusive -> MUST promote to L2!
+            return makeFakeAggregate(candName, {
+              passRate: 1, treeSteps: null, treeOutputTokens: null,
+              basePassRate: 1, baseTreeSteps: 2, baseTreeOutputTokens: 100
+            })
+          }
+          return makeFakeAggregate(candName, {
+            passRate: 1, treeSteps: 1, treeOutputTokens: 80,
+            basePassRate: 1, baseTreeSteps: 2, baseTreeOutputTokens: 100
+          })
+        }
+        // Full L2 aggregate (must have all 3 tasks in order t1, t2, t3)
+        assert.deepEqual(req.result.tasks.map(t => t.taskId), ['t1', 't2', 't3'])
+        return makeFakeAggregate(candName, {
+          passRate: 1, treeSteps: 1.5, treeOutputTokens: 75,
+          basePassRate: 0.75, baseTreeSteps: 3, baseTreeOutputTokens: 150
+        })
+      },
+      runReader() {}
+    }
+
+    const reuseArchive = join(dir, 'arch-reuse')
+    const reuseRes = runCampaign(reuseLoaded, { archiveDir: reuseArchive, tools: reuseTools })
+    assert.equal(reuseRes.status, 'completed')
+    // bad-canary: 1 call (s1 only); inc-canary: 3 calls (s1 reused + s2, s3); good-canary: 3 calls (s1 reused + s2, s3)
+    assert.equal(reuseRes.budgetUsed.replayCalls, 7)
+    assert.deepEqual(
+      reuseReplayLog.filter(r => r.candName === 'bad-canary').map(r => r.sessionId),
+      ['s1']
+    )
+    assert.deepEqual(
+      reuseReplayLog.filter(r => r.candName === 'inc-canary').map(r => r.sessionId),
+      ['s1', 's2', 's3']
+    )
+    // Sentinel file written in L1 worktree for inc-canary:s1 survived L2!
+    assert.ok(existsSync(sentinelPaths.get('inc-canary:s1')))
+
+    const badCanary = reuseRes.candidates.find(c => c.id === 'bad-canary')
+    assert.equal(badCanary.status, 'rejected')
+    assert.equal(badCanary.stage, 'canary')
+    assert.equal(badCanary.metrics, null)
+    assert.equal(badCanary.canary.promoted, false)
+    assert.equal(badCanary.canary.reusedInFull, false)
+    assert.equal(badCanary.canary.metrics.passRate, 0)
+
+    const incCanary = reuseRes.candidates.find(c => c.id === 'inc-canary')
+    assert.equal(incCanary.status, 'admitted')
+    assert.equal(incCanary.stage, 'full')
+    assert.equal(incCanary.canary.status, 'inconclusive')
+    assert.equal(incCanary.canary.promoted, true)
+    assert.equal(incCanary.canary.reusedInFull, true)
+
+    // seed.metrics must come from L2 full baseline (0.75), NEVER from canary baseline (1.0)
+    const seedRec = reuseRes.candidates.find(c => c.id === 'seed')
+    assert.equal(seedRec.metrics.passRate, 0.75)
+
+    // summary.md includes Stage column when tiered gating is active
+    const summaryMd = readFileSync(reuseRes.summaryPath, 'utf8')
+    assert.ok(summaryMd.includes('| Stage |'))
+    assert.ok(summaryMd.includes('| rejected | canary |'))
+
+    // 2. Separate-repeats path: config.repeats=3, canary={ tasks:['t1'], repeats:1 }, 2 tasks
+    const sepLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'canary-sep',
+      tasks: [
+        { id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') },
+        { id: 't2', sessionId: 's2', at: 0, spec: join(dir, 'eval.yaml') }
+      ],
+      repeats: 3,
+      canary: { tasks: ['t1'], repeats: 1 },
+      candidates: [
+        { name: 'sep-bad', variant: { inject: 'bad' } },
+        { name: 'sep-good', variant: { inject: 'good' } },
+        { name: 'sep-budget-stop', variant: { inject: 'over-budget' } }
+      ],
+      reports: { enabled: false },
+      // Budget = 4: sep-bad uses 1 (leaving 3), sep-good reserves 1+2=3 and uses 3 (leaving 0), sep-budget-stop stops!
+      budget: { maxReplayCalls: 4 }
+    })
+
+    const sepLog = []
+    const sepTools = {
+      runReplayJson(req) {
+        const candName = req.variants[1].name
+        sepLog.push({ candName, sessionId: req.id, repeats: req.repeats, out: req.out })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [{ name: 'baseline' }, { name: candName }] }
+      },
+      runEvalJson(req) {
+        if (req.action === 'compare') {
+          return { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare', candName: req.result.arms[1].name }
+        }
+        const isMulti = Array.isArray(req.result?.tasks)
+        const candName = isMulti ? req.result.tasks[0].candName : req.result.candName
+        if (candName === 'sep-bad') {
+          return makeFakeAggregate(candName, { passRate: 0, basePassRate: 1 })
+        }
+        return makeFakeAggregate(candName, { passRate: 1, basePassRate: 1 })
+      },
+      runReader() {}
+    }
+
+    const sepArchive = join(dir, 'arch-sep')
+    const sepRes = runCampaign(sepLoaded, { archiveDir: sepArchive, tools: sepTools })
+    assert.equal(sepRes.stopReason, 'budget_exhausted')
+    assert.equal(sepRes.budgetUsed.replayCalls, 4)
+    assert.deepEqual(
+      sepLog.map(x => `${x.candName}:${x.sessionId}:r${x.repeats}`),
+      ['sep-bad:s1:r1', 'sep-good:s1:r1', 'sep-good:s1:r3', 'sep-good:s2:r3']
+    )
+    // Separate canary worktree hash differs from L2 worktree hash for sep-good:s1
+    const sepGoodS1 = sepLog.filter(x => x.candName === 'sep-good' && x.sessionId === 's1')
+    assert.notEqual(sepGoodS1[0].out, sepGoodS1[1].out)
+    assert.equal(sepRes.candidates.find(c => c.id === 'sep-good').canary.reusedInFull, false)
+    assert.ok(existsSync(join(sepArchive, 'candidates', 'sep-good', 'canary', 'tasks', 't1', 'eval-compare.json')))
+    assert.ok(existsSync(join(sepArchive, 'candidates', 'sep-good', 'tasks', 't1', 'eval-compare.json')))
+
+    // 3. Consistent consecutiveErrors accounting: L2 admission error increments consecutiveErrors
+    const errLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'l2-err-acct',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') }],
+      admission: { mode: 'pass' },
+      candidates: [
+        { name: 'e1', variant: { inject: '1' } },
+        { name: 'e2', variant: { inject: '2' } }
+      ],
+      reports: { enabled: false },
+      budget: { maxConsecutiveErrors: 1 }
+    })
+    const errTools = {
+      runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }),
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('e1', { passRate: 0, cmpStatus: 'error' }),
+      runReader: () => {}
+    }
+    const errRes = runCampaign(errLoaded, { archiveDir: join(dir, 'arch-l2-err'), tools: errTools })
+    assert.equal(errRes.stopReason, 'consecutive_errors')
+    assert.equal(errRes.budgetUsed.consecutiveErrors, 1)
+    assert.equal(errRes.candidates.length, 2) // seed + e1 only (e2 stopped by breaker!)
+
+    // 4. --resume retries static preflight error candidate while skipping preflight rejected candidate
+    const resLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'preflight-resume',
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: join(dir, 'eval.yaml') }],
+      candidates: [
+        { name: 'pf-fail', variant: { inject: 'fail' } },
+        { name: 'pf-flaky-err', variant: { inject: 'err-then-pass' } }
+      ],
+      preflight: { checks: [{ name: 'c', command: [process.execPath, '-v'] }] },
+      reports: { enabled: false },
+      budget: { maxConsecutiveErrors: 1 }
+    })
+    const seenPreflight = []
+    let attempt = 0
+    const resTools = {
+      runPreflightCheck(ctx, check) {
+        seenPreflight.push(ctx.candidate.id)
+        if (ctx.candidate.id === 'pf-fail') return { name: check.name, status: 'fail', durationMs: 1, reason: 'bad regex' }
+        attempt += 1
+        return attempt === 1
+          ? { name: check.name, status: 'error', durationMs: 1, reason: 'transient infra error' }
+          : { name: check.name, status: 'pass', durationMs: 1, reason: 'passed' }
+      },
+      runReplayJson: req => ({ schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, arms: [] }),
+      runEvalJson: req => req.action === 'compare'
+        ? { schemaVersion: 1, producer: 'dsh-agent-rsi/eval', action: 'compare' }
+        : makeFakeAggregate('pf-flaky-err', { passRate: 1, basePassRate: 0.5 }),
+      runReader: () => {}
+    }
+    const resArchive = join(dir, 'arch-pf-resume')
+    const firstRun = runCampaign(resLoaded, { archiveDir: resArchive, tools: resTools })
+    assert.equal(firstRun.stopReason, 'consecutive_errors')
+    assert.deepEqual(seenPreflight, ['pf-fail', 'pf-flaky-err'])
+
+    const resumedRun = runCampaign(resLoaded, { archiveDir: resArchive, resume: true, tools: resTools })
+    assert.equal(resumedRun.status, 'completed')
+    // pf-fail was NOT re-run; only pf-flaky-err retried and got admitted!
+    assert.deepEqual(seenPreflight, ['pf-fail', 'pf-flaky-err', 'pf-flaky-err'])
+    assert.equal(resumedRun.candidates.find(c => c.id === 'pf-flaky-err').status, 'admitted')
+    assert.equal(resumedRun.candidates.find(c => c.id === 'pf-flaky-err').stage, 'full')
+  } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })

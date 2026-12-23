@@ -252,15 +252,24 @@ export function taskDir(archiveDir, candidateId, taskId) {
   return join(candidateDir(archiveDir, candidateId), 'tasks', taskId)
 }
 
+export function canaryTaskDir(archiveDir, candidateId, taskId) {
+  return join(candidateDir(archiveDir, candidateId), 'canary', 'tasks', taskId)
+}
+
 export function taskWorktreesDir(archiveDir, candidateId, taskId) {
   const hash = createHash('sha256').update(JSON.stringify([candidateId, taskId])).digest('hex').slice(0, 12)
+  return join(archiveDir, 'wt', hash)
+}
+
+export function canaryWorktreesDir(archiveDir, candidateId, taskId) {
+  const hash = createHash('sha256').update(JSON.stringify([candidateId, 'canary', taskId])).digest('hex').slice(0, 12)
   return join(archiveDir, 'wt', hash)
 }
 
 function fmtCell(value) {
   if (value === null || value === undefined) return 'N/A'
   if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(3).replace(/\.?0+$/, '')
-  return String(value).replaceAll('|', '\\|').replaceAll('\n', ' ')
+  return String(value).replaceAll('|', '\\|').replace(/\r?\n|\r/g, ' ')
 }
 
 function fmtRate(value) {
@@ -269,6 +278,7 @@ function fmtRate(value) {
 
 export function renderArchiveSummaryMd(state) {
   const frontierSet = new Set(state.frontierIds ?? [])
+  const hasStages = state.candidates.some(c => c.stage !== undefined)
   const lines = [
     `# RSI Campaign: ${state.campaign}`,
     '',
@@ -284,13 +294,18 @@ export function renderArchiveSummaryMd(state) {
     '',
     '## Leaderboard',
     '',
-    '| Candidate | Parent | Round | Status | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+    hasStages
+      ? '| Candidate | Parent | Round | Status | Stage | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |'
+      : '| Candidate | Parent | Round | Status | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |',
+    hasStages
+      ? '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+      : '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
   ]
   for (const c of state.candidates) {
     const m = c.metrics
+    const stageCell = hasStages ? ` ${fmtCell(c.stage ?? '—')} |` : ''
     lines.push(
-      `| ${fmtCell(c.id)} | ${fmtCell(c.parentId ?? '—')} | ${fmtCell(c.round)} | ${fmtCell(c.status)} | ${frontierSet.has(c.id) ? 'yes' : 'no'} | ${fmtRate(m?.passRate)} | ${fmtCell(m?.score)} | ${fmtCell(m?.treeSteps)} | ${fmtCell(m?.treeOutputTokens)} | ${fmtCell(m?.subagentCount)} | ${fmtCell(c.reason ?? '—')} |`
+      `| ${fmtCell(c.id)} | ${fmtCell(c.parentId ?? '—')} | ${fmtCell(c.round)} | ${fmtCell(c.status)} |${stageCell} ${frontierSet.has(c.id) ? 'yes' : 'no'} | ${fmtRate(m?.passRate)} | ${fmtCell(m?.score)} | ${fmtCell(m?.treeSteps)} | ${fmtCell(m?.treeOutputTokens)} | ${fmtCell(m?.subagentCount)} | ${fmtCell(c.reason ?? '—')} |`
     )
   }
   const withReports = state.candidates.filter(c => c.reports && Object.keys(c.reports).length > 0)

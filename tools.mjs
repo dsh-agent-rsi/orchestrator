@@ -239,11 +239,260 @@ export function runProposer(payload, proposerCfg, opts = {}) {
   return validateProposerOutput(parsed, { maxProposals: maxProposalsPerRound, baseDir: opts.baseDir ?? process.cwd() })
 }
 
+const PREFLIGHT_OUTPUT_LIMIT = 8192
+const PREFLIGHT_REASON_LIMIT = 500
+const PREFLIGHT_METRICS_MAX_KEYS = 32
+const PREFLIGHT_METRIC_STR_LIMIT = 256
+const PREFLIGHT_JSON_STATUSES = new Set(['pass', 'fail', 'error'])
+
+function truncateOutput(text, limit = PREFLIGHT_OUTPUT_LIMIT) {
+  const s = String(text ?? '')
+  if (s.length <= limit) return s
+  return `${s.slice(0, limit)}\n... [truncated ${s.length - limit} chars]`
+}
+
+function truncateReason(text, limit = PREFLIGHT_REASON_LIMIT) {
+  const s = String(text ?? '').trim()
+  if (s.length <= limit) return s
+  return `${s.slice(0, limit)}...`
+}
+
+function summarizeCheckFailure(res, fallback) {
+  const detail = (res.stderr || '').trim() || (res.stdout || '').trim()
+  if (!detail) return fallback
+  return truncateReason(detail)
+}
+
+function sanitizePreflightMetrics(raw) {
+  if (!isPlainObject(raw)) return undefined
+  const out = {}
+  let count = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= PREFLIGHT_METRICS_MAX_KEYS) break
+    if (v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+      out[k] = v
+      count += 1
+    } else if (typeof v === 'string') {
+      out[k] = v.length > PREFLIGHT_METRIC_STR_LIMIT ? `${v.slice(0, PREFLIGHT_METRIC_STR_LIMIT)}...` : v
+      count += 1
+    }
+  }
+  return count > 0 ? out : undefined
+}
+
+export function runPreflightCheck(context, checkCfg, opts = {}) {
+  const {
+    name,
+    command,
+    cwd: checkCwd,
+    timeoutMs = 60000,
+    env: checkEnv,
+    format = 'exit_code'
+  } = checkCfg
+  const cwd = checkCwd ?? context?.paths?.baseDir ?? opts.baseDir ?? process.cwd()
+  const platform = opts.platform ?? process.platform
+
+  const childEnv = {
+    ...process.env,
+    ...(opts.env ?? {}),
+    DSH_RSI_CAMPAIGN: String(context?.campaign ?? ''),
+    DSH_RSI_CANDIDATE_ID: String(context?.candidate?.id ?? ''),
+    DSH_RSI_CHECK_NAME: String(name ?? ''),
+    DSH_RSI_CANDIDATE_DIR: String(context?.paths?.candidateDir ?? ''),
+    DSH_RSI_BASE_DIR: String(context?.paths?.baseDir ?? cwd),
+    DSH_RSI_ARCHIVE_DIR: String(context?.paths?.archiveDir ?? '')
+  }
+  if (opts.inputFile) {
+    childEnv.DSH_RSI_PREFLIGHT_INPUT = String(opts.inputFile)
+  } else {
+    delete childEnv.DSH_RSI_PREFLIGHT_INPUT
+  }
+  if (context?.project !== undefined) {
+    childEnv.DSH_RSI_PROJECT = String(context.project)
+  } else {
+    delete childEnv.DSH_RSI_PROJECT
+  }
+  if (context?.candidate?.variant?.patch !== undefined) {
+    childEnv.DSH_RSI_VARIANT_PATCH = String(context.candidate.variant.patch)
+  } else {
+    delete childEnv.DSH_RSI_VARIANT_PATCH
+  }
+  if (checkEnv) Object.assign(childEnv, checkEnv)
+
+  const spawnOpts = {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: MAX_BUFFER,
+    timeout: timeoutMs,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: childEnv
+  }
+
+  const started = Date.now()
+  const isShell = !Array.isArray(command)
+  let res
+  if (isShell) {
+    res = spawnSync(command, { ...spawnOpts, shell: true })
+  } else {
+    const bin = /[\\/]/.test(command[0]) && !isAbsolute(command[0])
+      ? resolve(cwd, command[0])
+      : command[0]
+    res = spawnBin(bin, command.slice(1), spawnOpts)
+  }
+  const durationMs = Math.max(0, Date.now() - started)
+  const stdout = truncateOutput(res.stdout)
+  const stderr = truncateOutput(res.stderr)
+
+  if (res.error) {
+    if (res.error.code === 'ETIMEDOUT') {
+      return {
+        name,
+        status: 'fail',
+        exitCode: res.status ?? null,
+        signal: res.signal ?? null,
+        durationMs,
+        reason: `Preflight check "${name}" timed out after ${timeoutMs}ms`,
+        stdout,
+        stderr
+      }
+    }
+    const label = isShell ? command : command[0]
+    const reason = res.error.code === 'ENOENT'
+      ? `Preflight executable not found: "${label}" (cwd: ${cwd})`
+      : `Failed to execute preflight check "${name}": ${res.error.message}`
+    return {
+      name,
+      status: 'error',
+      exitCode: null,
+      signal: null,
+      durationMs,
+      reason,
+      stdout,
+      stderr
+    }
+  }
+
+  if (res.status === null) {
+    return {
+      name,
+      status: 'error',
+      exitCode: null,
+      signal: res.signal ?? null,
+      durationMs,
+      reason: `Preflight check "${name}" terminated by signal ${res.signal ?? 'unknown'}`,
+      stdout,
+      stderr
+    }
+  }
+
+  if (isShell) {
+    const isShellExecError = platform === 'win32'
+      ? res.status === 9009
+      : (res.status === 126 || res.status === 127)
+    if (isShellExecError) {
+      return {
+        name,
+        status: 'error',
+        exitCode: res.status,
+        signal: null,
+        durationMs,
+        reason: summarizeCheckFailure(res, `Preflight shell command failed with exit ${res.status}`),
+        stdout,
+        stderr
+      }
+    }
+  }
+
+  if (format === 'json') {
+    const raw = (res.stdout || '').trim().replace(/^\uFEFF/, '')
+    let parsed = null
+    if (raw) {
+      try { parsed = JSON.parse(raw) } catch { parsed = null }
+    }
+    if (!isPlainObject(parsed)) {
+      return {
+        name,
+        status: 'error',
+        exitCode: res.status,
+        signal: null,
+        durationMs,
+        reason: `Preflight check "${name}" returned invalid JSON stdout (exit ${res.status}): ${summarizeCheckFailure(res, 'empty output')}`,
+        stdout,
+        stderr
+      }
+    }
+    if (typeof parsed.status !== 'string' || !PREFLIGHT_JSON_STATUSES.has(parsed.status)) {
+      return {
+        name,
+        status: 'error',
+        exitCode: res.status,
+        signal: null,
+        durationMs,
+        reason: `Preflight check "${name}" returned invalid status "${String(parsed.status)}"`,
+        stdout,
+        stderr
+      }
+    }
+    if (parsed.status === 'pass' && res.status !== 0) {
+      return {
+        name,
+        status: 'error',
+        exitCode: res.status,
+        signal: null,
+        durationMs,
+        reason: `Preflight check "${name}" exited ${res.status} despite status="pass"`,
+        stdout,
+        stderr
+      }
+    }
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
+      ? truncateReason(parsed.reason)
+      : (parsed.status === 'pass' ? 'passed' : summarizeCheckFailure(res, `status=${parsed.status} (exit ${res.status})`))
+    const metrics = sanitizePreflightMetrics(parsed.metrics)
+    return {
+      name,
+      status: parsed.status,
+      exitCode: res.status,
+      signal: null,
+      durationMs,
+      reason,
+      ...(metrics && { metrics }),
+      stdout,
+      stderr
+    }
+  }
+
+  if (res.status === 0) {
+    return {
+      name,
+      status: 'pass',
+      exitCode: 0,
+      signal: null,
+      durationMs,
+      reason: 'passed',
+      stdout,
+      stderr
+    }
+  }
+  return {
+    name,
+    status: 'fail',
+    exitCode: res.status,
+    signal: null,
+    durationMs,
+    reason: summarizeCheckFailure(res, `Preflight check "${name}" failed (exit ${res.status})`),
+    stdout,
+    stderr
+  }
+}
+
 export function createDefaultTools(opts = {}) {
   return {
     runReplayJson: req => runReplayJson(req, opts),
     runEvalJson: req => runEvalJson(req, opts),
     runReader: (artifact, readerOpts) => runReader(artifact, readerOpts, opts),
-    runProposer: (payload, proposerCfg, propOpts) => runProposer(payload, proposerCfg, { ...opts, ...propOpts })
+    runProposer: (payload, proposerCfg, propOpts) => runProposer(payload, proposerCfg, { ...opts, ...propOpts }),
+    runPreflightCheck: (context, checkCfg, checkOpts) => runPreflightCheck(context, checkCfg, { ...opts, ...checkOpts })
   }
 }

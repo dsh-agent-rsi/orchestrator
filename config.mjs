@@ -9,6 +9,9 @@ export const SELECTION_POLICIES = Object.freeze(['best', 'pareto', 'latest_admit
 export const BASELINE_MODES = Object.freeze(['seed', 'parent'])
 export const ADMISSION_MODES = Object.freeze(['pass', 'improve_or_maintain', 'pareto_non_dominated'])
 export const CANDIDATE_STATUSES = Object.freeze(['seed', 'admitted', 'rejected', 'inconclusive', 'error'])
+export const CANDIDATE_STAGES = Object.freeze(['preflight', 'canary', 'full'])
+export const PREFLIGHT_WHEN = Object.freeze(['always', 'has_patch'])
+export const PREFLIGHT_FORMATS = Object.freeze(['exit_code', 'json'])
 export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals'])
 export const REPORT_FORMATS = Object.freeze(['html', 'md'])
 export const VARIANT_FIELDS = Object.freeze([
@@ -44,6 +47,8 @@ const TOP_KEYS = new Set([
   'baselineMode',
   'admission',
   'aggregateConfig',
+  'preflight',
+  'canary',
   'reports',
   'budget'
 ])
@@ -51,6 +56,9 @@ const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'ma
 const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'variant'])
 const PROPOSER_KEYS = new Set(['command', 'timeoutMs', 'env', 'config', 'maxProposalsPerRound'])
 const ADMISSION_KEYS = new Set(['mode', 'minPassRate', 'maxTreeSteps', 'maxTreeOutputTokens', 'requireAggregatePass'])
+const PREFLIGHT_KEYS = new Set(['checks', 'failFast'])
+const PREFLIGHT_CHECK_KEYS = new Set(['name', 'command', 'cwd', 'timeoutMs', 'env', 'when', 'format'])
+const CANARY_KEYS = new Set(['tasks', 'repeats', 'admission', 'aggregateConfig'])
 const REPORTS_KEYS = new Set(['enabled', 'formats'])
 const BUDGET_KEYS = new Set(['maxRounds', 'maxCandidates', 'maxReplayCalls', 'maxConsecutiveErrors'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
@@ -296,41 +304,14 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     ? assertEnum(raw.baselineMode, BASELINE_MODES, 'baselineMode')
     : 'seed'
 
-  let admission = { mode: 'improve_or_maintain', requireAggregatePass: false }
-  if (raw.admission !== undefined) {
-    if (!isPlainObject(raw.admission)) throw new Error('Invalid admission: expected object')
-    checkAllowedKeys(raw.admission, ADMISSION_KEYS, 'admission')
-    const mode = raw.admission.mode !== undefined
-      ? assertEnum(raw.admission.mode, ADMISSION_MODES, 'admission.mode')
-      : 'improve_or_maintain'
-    admission = { mode, requireAggregatePass: raw.admission.requireAggregatePass ?? false }
-    if (typeof admission.requireAggregatePass !== 'boolean')
-      throw new Error('Invalid admission.requireAggregatePass: expected boolean')
-    if (raw.admission.minPassRate !== undefined) {
-      if (typeof raw.admission.minPassRate !== 'number' || !Number.isFinite(raw.admission.minPassRate) || raw.admission.minPassRate < 0 || raw.admission.minPassRate > 1)
-        throw new Error('Invalid admission.minPassRate: expected finite number between 0 and 1')
-      admission.minPassRate = raw.admission.minPassRate
-    }
-    if (raw.admission.maxTreeSteps !== undefined) {
-      if (typeof raw.admission.maxTreeSteps !== 'number' || !Number.isFinite(raw.admission.maxTreeSteps) || raw.admission.maxTreeSteps <= 0)
-        throw new Error('Invalid admission.maxTreeSteps: expected positive finite number')
-      admission.maxTreeSteps = raw.admission.maxTreeSteps
-    }
-    if (raw.admission.maxTreeOutputTokens !== undefined) {
-      if (typeof raw.admission.maxTreeOutputTokens !== 'number' || !Number.isFinite(raw.admission.maxTreeOutputTokens) || raw.admission.maxTreeOutputTokens < 0)
-        throw new Error('Invalid admission.maxTreeOutputTokens: expected non-negative finite number')
-      admission.maxTreeOutputTokens = raw.admission.maxTreeOutputTokens
-    }
-  }
-
-  let aggregateConfig = null
-  if (raw.aggregateConfig !== undefined && raw.aggregateConfig !== null) {
-    aggregateConfig = typeof raw.aggregateConfig === 'string'
-      ? resolveMaybeRelative(raw.aggregateConfig, baseDir)
-      : (isPlainObject(raw.aggregateConfig)
-          ? raw.aggregateConfig
-          : (() => { throw new Error('Invalid aggregateConfig: expected path string or object') })())
-  }
+  const admission = validateAdmission(raw.admission, 'admission')
+  const aggregateConfig = validateAggregateConfigField(raw.aggregateConfig, baseDir, 'aggregateConfig')
+  const preflight = raw.preflight !== undefined && raw.preflight !== null
+    ? validatePreflight(raw.preflight, { baseDir })
+    : undefined
+  const canary = raw.canary !== undefined && raw.canary !== null
+    ? validateCanary(raw.canary, { tasks, repeats, baseDir })
+    : undefined
 
   let reports = { enabled: true, formats: ['html', 'md'] }
   if (raw.reports !== undefined) {
@@ -370,6 +351,8 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     baselineMode,
     admission,
     aggregateConfig,
+    ...(preflight !== undefined && { preflight }),
+    ...(canary !== undefined && { canary }),
     reports,
     budget
   }
@@ -380,6 +363,141 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     configPath,
     baseDir
   }
+}
+
+function validateAdmission(rawAdmission, label = 'admission') {
+  const admission = { mode: 'improve_or_maintain', requireAggregatePass: false }
+  if (rawAdmission === undefined) return admission
+  if (!isPlainObject(rawAdmission)) throw new Error(`Invalid ${label}: expected object`)
+  checkAllowedKeys(rawAdmission, ADMISSION_KEYS, label)
+  admission.mode = rawAdmission.mode !== undefined
+    ? assertEnum(rawAdmission.mode, ADMISSION_MODES, `${label}.mode`)
+    : 'improve_or_maintain'
+  admission.requireAggregatePass = rawAdmission.requireAggregatePass ?? false
+  if (typeof admission.requireAggregatePass !== 'boolean')
+    throw new Error(`Invalid ${label}.requireAggregatePass: expected boolean`)
+  if (rawAdmission.minPassRate !== undefined) {
+    if (typeof rawAdmission.minPassRate !== 'number' || !Number.isFinite(rawAdmission.minPassRate) || rawAdmission.minPassRate < 0 || rawAdmission.minPassRate > 1)
+      throw new Error(`Invalid ${label}.minPassRate: expected finite number between 0 and 1`)
+    admission.minPassRate = rawAdmission.minPassRate
+  }
+  if (rawAdmission.maxTreeSteps !== undefined) {
+    if (typeof rawAdmission.maxTreeSteps !== 'number' || !Number.isFinite(rawAdmission.maxTreeSteps) || rawAdmission.maxTreeSteps <= 0)
+      throw new Error(`Invalid ${label}.maxTreeSteps: expected positive finite number`)
+    admission.maxTreeSteps = rawAdmission.maxTreeSteps
+  }
+  if (rawAdmission.maxTreeOutputTokens !== undefined) {
+    if (typeof rawAdmission.maxTreeOutputTokens !== 'number' || !Number.isFinite(rawAdmission.maxTreeOutputTokens) || rawAdmission.maxTreeOutputTokens < 0)
+      throw new Error(`Invalid ${label}.maxTreeOutputTokens: expected non-negative finite number`)
+    admission.maxTreeOutputTokens = rawAdmission.maxTreeOutputTokens
+  }
+  return admission
+}
+
+function validateAggregateConfigField(rawAgg, baseDir, label = 'aggregateConfig') {
+  if (rawAgg === undefined || rawAgg === null) return null
+  if (typeof rawAgg === 'string') return resolveMaybeRelative(rawAgg, baseDir)
+  if (isPlainObject(rawAgg)) return rawAgg
+  throw new Error(`Invalid ${label}: expected path string or object`)
+}
+
+function validatePreflight(rawPreflight, { baseDir }) {
+  if (!isPlainObject(rawPreflight)) throw new Error('Invalid preflight: expected object')
+  checkAllowedKeys(rawPreflight, PREFLIGHT_KEYS, 'preflight')
+  const failFast = rawPreflight.failFast ?? true
+  if (typeof failFast !== 'boolean') throw new Error('Invalid preflight.failFast: expected boolean')
+  if (!Array.isArray(rawPreflight.checks) || rawPreflight.checks.length === 0)
+    throw new Error('Invalid preflight.checks: expected non-empty array')
+  if (rawPreflight.checks.length > 32)
+    throw new Error('Invalid preflight.checks: cannot exceed 32 checks')
+
+  const seenNames = new Set()
+  const checks = rawPreflight.checks.map((entry, idx) => {
+    const label = `preflight.checks[${idx}]`
+    if (!isPlainObject(entry)) throw new Error(`Invalid ${label}: expected object`)
+    checkAllowedKeys(entry, PREFLIGHT_CHECK_KEYS, label)
+    const name = assertNonEmptyString(entry.name, `${label}.name`)
+    if (!ID_RE.test(name)) throw new Error(`Invalid ${label}.name "${name}": must match ${ID_RE}`)
+    if (seenNames.has(name)) throw new Error(`Duplicate preflight check name: ${name}`)
+    seenNames.add(name)
+
+    const cwd = entry.cwd !== undefined ? resolveMaybeRelative(entry.cwd, baseDir) : resolve(baseDir)
+    const rawCmd = validateCommand(entry.command, `${label}.command`)
+    const command = Array.isArray(rawCmd) && /[\\/]/.test(rawCmd[0]) && !isAbsolute(rawCmd[0])
+      ? [resolve(cwd, rawCmd[0]), ...rawCmd.slice(1)]
+      : rawCmd
+    const timeoutMs = entry.timeoutMs !== undefined
+      ? assertPositiveInt(entry.timeoutMs, `${label}.timeoutMs`, { min: 1, max: 3600000 })
+      : 60000
+    const env = validateEnvMap(entry.env, `${label}.env`)
+    const when = entry.when !== undefined
+      ? assertEnum(entry.when, PREFLIGHT_WHEN, `${label}.when`)
+      : 'always'
+    const format = entry.format !== undefined
+      ? assertEnum(entry.format, PREFLIGHT_FORMATS, `${label}.format`)
+      : 'exit_code'
+    return {
+      name,
+      command,
+      cwd,
+      timeoutMs,
+      ...(env && { env }),
+      when,
+      format
+    }
+  })
+
+  return { failFast, checks }
+}
+
+function validateCanary(rawCanary, { tasks, repeats, baseDir }) {
+  if (!isPlainObject(rawCanary)) throw new Error('Invalid canary: expected object')
+  checkAllowedKeys(rawCanary, CANARY_KEYS, 'canary')
+  const taskIdSet = new Set(tasks.map(t => t.id))
+
+  let canaryTasks
+  if (rawCanary.tasks !== undefined) {
+    if (!Array.isArray(rawCanary.tasks) || rawCanary.tasks.length === 0)
+      throw new Error('Invalid canary.tasks: expected non-empty array of task IDs')
+    const seen = new Set()
+    canaryTasks = rawCanary.tasks.map((id, idx) => {
+      assertNonEmptyString(id, `canary.tasks[${idx}]`)
+      if (!taskIdSet.has(id)) throw new Error(`Invalid canary.tasks[${idx}]: unknown task id "${id}"`)
+      if (seen.has(id)) throw new Error(`Duplicate canary task id: ${id}`)
+      seen.add(id)
+      return id
+    })
+  } else {
+    canaryTasks = tasks.map(t => t.id)
+  }
+
+  const canaryRepeats = rawCanary.repeats !== undefined
+    ? assertPositiveInt(rawCanary.repeats, 'canary.repeats', { min: 1, max: 20 })
+    : 1
+  if (canaryRepeats > repeats) {
+    throw new Error(`Invalid canary.repeats (${canaryRepeats}): cannot exceed campaign repeats (${repeats})`)
+  }
+  if (canaryTasks.length === tasks.length && canaryRepeats === repeats) {
+    throw new Error('Invalid canary: must select fewer tasks than campaign tasks or fewer repeats than campaign repeats')
+  }
+
+  const admission = validateAdmission(rawCanary.admission, 'canary.admission')
+  const aggregateConfig = validateAggregateConfigField(rawCanary.aggregateConfig, baseDir, 'canary.aggregateConfig')
+
+  return {
+    tasks: canaryTasks,
+    repeats: canaryRepeats,
+    admission,
+    aggregateConfig
+  }
+}
+
+export function maxReplayCallsPerCandidate(config) {
+  const fullCalls = config.tasks.length
+  if (!config.canary) return fullCalls
+  return config.canary.repeats < config.repeats
+    ? config.canary.tasks.length + fullCalls
+    : fullCalls
 }
 
 export function loadCampaignConfig(input) {

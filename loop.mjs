@@ -2,6 +2,8 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import {
   appendArchiveEvent,
+  canaryTaskDir,
+  canaryWorktreesDir,
   candidateDir,
   compareParetoPair,
   computeParetoFrontier,
@@ -16,7 +18,7 @@ import {
   writeJsonAtomic,
   writeTextAtomic
 } from './archive.mjs'
-import { validateCandidateName } from './config.mjs'
+import { maxReplayCallsPerCandidate, validateCandidateName } from './config.mjs'
 
 function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
@@ -118,7 +120,10 @@ function summarizeCandidatesForProposer(state) {
     reason: c.reason,
     hypothesis: c.hypothesis,
     variant: c.variant,
-    metrics: c.metrics
+    metrics: c.metrics,
+    ...(c.stage !== undefined && { stage: c.stage }),
+    ...(c.preflight !== undefined && { preflight: c.preflight }),
+    ...(c.canary !== undefined && { canary: c.canary })
   }))
 }
 
@@ -157,8 +162,214 @@ function renderReports({ archiveDir, candDir, candidateId, aggregateResult, eval
   return out
 }
 
+function runTaskEvaluation({
+  state,
+  config,
+  task,
+  candidateName,
+  baselineVariant,
+  candVariant,
+  repeats,
+  outTaskDir,
+  worktreesDir,
+  tools
+}) {
+  // Clear partial checkouts from any interrupted prior attempt of this candidate/task.
+  rmSync(worktreesDir, { recursive: true, force: true })
+  mkdirSync(dirname(worktreesDir), { recursive: true })
+  mkdirSync(outTaskDir, { recursive: true })
+
+  const replayReq = {
+    action: 'compare',
+    id: task.sessionId,
+    ...(config.project !== undefined && { project: config.project }),
+    ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
+    ...(task.store && { store: task.store }),
+    out: worktreesDir,
+    ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
+    ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
+    ...(task.account !== undefined && { account: task.account }),
+    repeats,
+    variants: [
+      { name: 'baseline', ...baselineVariant },
+      { name: candidateName, ...candVariant }
+    ]
+  }
+  state.budgetUsed.replayCalls += 1
+  const replayCompare = tools.runReplayJson(replayReq)
+  writeJsonAtomic(join(outTaskDir, 'replay-compare.json'), replayCompare)
+
+  const evalCompare = tools.runEvalJson({
+    action: 'compare',
+    result: replayCompare,
+    spec: task.spec
+  })
+  writeJsonAtomic(join(outTaskDir, 'eval-compare.json'), evalCompare)
+  return { taskId: task.id, replayCompare, evalCompare }
+}
+
+function runPreflightStage({
+  archiveDir,
+  candDir,
+  baseDir,
+  config,
+  record,
+  parentCandidate,
+  baselineCandidate,
+  baselineVariant,
+  candVariant,
+  round,
+  tools
+}) {
+  const preflightInput = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/orchestrator',
+    stage: 'preflight',
+    campaign: config.campaign,
+    ...(config.project !== undefined && { project: config.project }),
+    round,
+    candidate: {
+      id: record.id,
+      name: record.name,
+      parentId: record.parentId,
+      baselineId: record.baselineId,
+      hypothesis: record.hypothesis,
+      variant: candVariant,
+      variantDelta: record.variantDelta
+    },
+    parent: {
+      id: parentCandidate?.id ?? 'seed',
+      variant: parentCandidate?.variant ?? {},
+      metrics: parentCandidate?.metrics ?? null
+    },
+    baseline: {
+      id: baselineCandidate?.id ?? 'seed',
+      variant: baselineVariant
+    },
+    paths: {
+      baseDir,
+      archiveDir,
+      candidateDir: candDir
+    }
+  }
+  const inputFile = join(candDir, 'preflight-input.json')
+  writeJsonAtomic(inputFile, preflightInput)
+
+  const fullChecks = []
+  let passed = 0
+  let failed = 0
+  let skipped = 0
+  let errored = 0
+  let durationMs = 0
+
+  for (const check of config.preflight.checks) {
+    if (check.when === 'has_patch' && candVariant.patch === undefined) {
+      skipped += 1
+      fullChecks.push({
+        name: check.name,
+        status: 'skipped',
+        exitCode: null,
+        signal: null,
+        durationMs: 0,
+        reason: 'skipped (variant has no patch)'
+      })
+      continue
+    }
+
+    let res
+    const started = Date.now()
+    try {
+      res = tools.runPreflightCheck(preflightInput, check, { baseDir, inputFile })
+    } catch (err) {
+      res = {
+        name: check.name,
+        status: 'error',
+        exitCode: null,
+        signal: null,
+        durationMs: Math.max(0, Date.now() - started),
+        reason: err.message
+      }
+    }
+    const status = res?.status === 'pass' || res?.status === 'fail' || res?.status === 'error'
+      ? res.status
+      : 'error'
+    const checkDuration = typeof res?.durationMs === 'number' && Number.isFinite(res.durationMs) ? res.durationMs : 0
+    const normalized = {
+      name: check.name,
+      status,
+      exitCode: res?.exitCode ?? null,
+      signal: res?.signal ?? null,
+      durationMs: checkDuration,
+      reason: typeof res?.reason === 'string' && res.reason.trim()
+        ? res.reason.trim()
+        : (status === 'pass' ? 'passed' : `Preflight check "${check.name}" returned status="${status}"`),
+      ...(res?.metrics && { metrics: res.metrics }),
+      ...(res?.stdout !== undefined && { stdout: res.stdout }),
+      ...(res?.stderr !== undefined && { stderr: res.stderr })
+    }
+    fullChecks.push(normalized)
+    durationMs += checkDuration
+    if (status === 'pass') passed += 1
+    else if (status === 'fail') failed += 1
+    else errored += 1
+
+    if (config.preflight.failFast && (status === 'fail' || status === 'error')) {
+      break
+    }
+  }
+
+  // Deterministic fail-dominates-error aggregation so a definitively failed candidate
+  // does not consume retry or consecutiveErrors slots when failFast is false.
+  const overallStatus = failed > 0 ? 'fail' : (errored > 0 ? 'error' : 'pass')
+  const fullReport = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/orchestrator',
+    stage: 'preflight',
+    candidateId: record.id,
+    status: overallStatus,
+    passed,
+    failed,
+    skipped,
+    errored,
+    durationMs,
+    checks: fullChecks
+  }
+  writeJsonAtomic(join(candDir, 'preflight.json'), fullReport)
+  appendArchiveEvent(archiveDir, {
+    event: 'preflight_completed',
+    round,
+    candidateId: record.id,
+    status: overallStatus,
+    passed,
+    failed,
+    skipped,
+    errored,
+    durationMs
+  })
+
+  const compactSummary = {
+    status: overallStatus,
+    passed,
+    failed,
+    skipped,
+    errored,
+    durationMs,
+    checks: fullChecks.map(c => ({
+      name: c.name,
+      status: c.status,
+      durationMs: c.durationMs,
+      reason: c.reason,
+      ...(c.metrics && { metrics: c.metrics })
+    }))
+  }
+  const firstFail = fullChecks.find(c => c.status === 'fail') ?? null
+  const firstError = fullChecks.find(c => c.status === 'error') ?? null
+  return { summary: compactSummary, firstFail, firstError }
+}
+
 function evaluateCandidate({
   archiveDir,
+  baseDir,
   state,
   config,
   candidateSpec,
@@ -174,6 +385,7 @@ function evaluateCandidate({
   const candDir = candidateDir(archiveDir, candidateSpec.name)
   mkdirSync(candDir, { recursive: true })
   const now = new Date().toISOString()
+  const hasTieredGating = Boolean(config.preflight || config.canary)
 
   const record = {
     id: candidateSpec.name,
@@ -191,95 +403,211 @@ function evaluateCandidate({
     createdAt: now
   }
 
-  const evalResults = []
+  let currentStage = config.preflight ? 'preflight' : (config.canary ? 'canary' : 'full')
+  let finalizedEarly = false
+
   try {
-    for (const task of config.tasks) {
-      const tDir = taskDir(archiveDir, candidateSpec.name, task.id)
-      const worktreesDir = taskWorktreesDir(archiveDir, candidateSpec.name, task.id)
-      // Clear partial checkouts from any interrupted prior attempt of this candidate/task.
-      rmSync(worktreesDir, { recursive: true, force: true })
-      mkdirSync(dirname(worktreesDir), { recursive: true })
-      mkdirSync(tDir, { recursive: true })
-
-      const replayReq = {
-        action: 'compare',
-        id: task.sessionId,
-        ...(config.project !== undefined && { project: config.project }),
-        ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
-        ...(task.store && { store: task.store }),
-        out: worktreesDir,
-        ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
-        ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
-        ...(task.account !== undefined && { account: task.account }),
-        repeats: config.repeats,
-        variants: [
-          { name: 'baseline', ...baselineVariant },
-          { name: candidateSpec.name, ...candVariant }
-        ]
-      }
-      state.budgetUsed.replayCalls += 1
-      const replayCompare = tools.runReplayJson(replayReq)
-      writeJsonAtomic(join(tDir, 'replay-compare.json'), replayCompare)
-
-      const evalCompare = tools.runEvalJson({
-        action: 'compare',
-        result: replayCompare,
-        spec: task.spec
+    // Stage L0: deterministic preflight checks (0 LLM tokens)
+    if (config.preflight) {
+      currentStage = 'preflight'
+      const { summary, firstFail, firstError } = runPreflightStage({
+        archiveDir,
+        candDir,
+        baseDir,
+        config,
+        record,
+        parentCandidate,
+        baselineCandidate,
+        baselineVariant,
+        candVariant,
+        round,
+        tools
       })
-      writeJsonAtomic(join(tDir, 'eval-compare.json'), evalCompare)
-      evalResults.push({ taskId: task.id, replayCompare, evalCompare })
+      record.preflight = summary
+      if (summary.status === 'fail') {
+        record.status = 'rejected'
+        record.stage = 'preflight'
+        record.reason = `Preflight failed (${firstFail.name}): ${firstFail.reason}`
+        state.budgetUsed.consecutiveErrors = 0
+        finalizedEarly = true
+      } else if (summary.status === 'error') {
+        record.status = 'error'
+        record.stage = 'preflight'
+        record.reason = `Preflight error (${firstError.name}): ${firstError.reason}`
+        state.budgetUsed.consecutiveErrors += 1
+        finalizedEarly = true
+      }
     }
 
-    const aggInput = evalResults.length === 1
-      ? evalResults[0].evalCompare
-      : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
-    const aggReq = {
-      action: 'aggregate',
-      result: aggInput,
-      ...(config.aggregateConfig && { config: config.aggregateConfig })
-    }
-    const aggregateResult = tools.runEvalJson(aggReq)
-    writeJsonAtomic(join(candDir, 'eval-aggregate.json'), aggregateResult)
+    // Stage L1: canary small-sample fast-fail screening
+    const reusableCanaryResults = new Map()
+    if (!finalizedEarly && config.canary) {
+      currentStage = 'canary'
+      const taskById = new Map(config.tasks.map(t => [t.id, t]))
+      const reuseInFull = config.canary.repeats === config.repeats
+      const canaryEvalResults = []
 
-    const candMetrics = extractCandidateMetrics(aggregateResult, candidateSpec.name)
-    const baseMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
-    if (baselineCandidate?.id === 'seed' && baselineCandidate.metrics === null && baseMetrics !== null) {
-      baselineCandidate.metrics = baseMetrics
-    }
-    const aggComp = Array.isArray(aggregateResult.comparisons)
-      ? aggregateResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
-      : null
-    const admission = admitCandidate(candMetrics, baseMetrics ?? baselineCandidate?.metrics ?? null, aggComp, config.admission)
-
-    record.status = admission.status
-    record.reason = admission.reason
-    record.metrics = candMetrics
-    record.aggregateVerdict = aggComp?.verdict ?? aggregateResult.verdict ?? null
-
-    if (config.reports.enabled) {
-      try {
-        record.reports = renderReports({
-          archiveDir,
-          candDir,
-          candidateId: candidateSpec.name,
-          aggregateResult,
-          evalResults,
-          formats: config.reports.formats,
+      for (const taskId of config.canary.tasks) {
+        const task = taskById.get(taskId)
+        const outTaskDir = reuseInFull
+          ? taskDir(archiveDir, candidateSpec.name, task.id)
+          : canaryTaskDir(archiveDir, candidateSpec.name, task.id)
+        const worktreesDir = reuseInFull
+          ? taskWorktreesDir(archiveDir, candidateSpec.name, task.id)
+          : canaryWorktreesDir(archiveDir, candidateSpec.name, task.id)
+        const entry = runTaskEvaluation({
+          state,
+          config,
+          task,
+          candidateName: candidateSpec.name,
+          baselineVariant,
+          candVariant,
+          repeats: config.canary.repeats,
+          outTaskDir,
+          worktreesDir,
           tools
         })
-      } catch (err) {
-        record.reportError = err.message
-        appendArchiveEvent(archiveDir, {
-          event: 'report_error',
-          round,
-          candidateId: record.id,
-          error: err.message
-        })
+        canaryEvalResults.push(entry)
+        if (reuseInFull) reusableCanaryResults.set(task.id, entry)
+      }
+
+      const canaryAggInput = canaryEvalResults.length === 1
+        ? canaryEvalResults[0].evalCompare
+        : { tasks: canaryEvalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+      const canaryAggReq = {
+        action: 'aggregate',
+        result: canaryAggInput,
+        ...(config.canary.aggregateConfig && { config: config.canary.aggregateConfig })
+      }
+      const canaryAggregateResult = tools.runEvalJson(canaryAggReq)
+      writeJsonAtomic(join(candDir, 'canary', 'eval-aggregate.json'), canaryAggregateResult)
+
+      const canaryCandMetrics = extractCandidateMetrics(canaryAggregateResult, candidateSpec.name)
+      const canaryBaseMetrics = extractCandidateMetrics(canaryAggregateResult, 'baseline')
+      const canaryAggComp = Array.isArray(canaryAggregateResult.comparisons)
+        ? canaryAggregateResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
+        : null
+      // Never fall back to full-L2 seed.metrics when evaluating partial canary results.
+      const canaryAdmission = admitCandidate(canaryCandMetrics, canaryBaseMetrics, canaryAggComp, config.canary.admission)
+      const promoted = canaryAdmission.status === 'admitted' || canaryAdmission.status === 'inconclusive'
+
+      record.canary = {
+        status: canaryAdmission.status,
+        promoted,
+        reason: canaryAdmission.reason,
+        taskIds: config.canary.tasks,
+        repeats: config.canary.repeats,
+        reusedInFull: reuseInFull && promoted,
+        metrics: canaryCandMetrics,
+        aggregateVerdict: canaryAggComp?.verdict ?? canaryAggregateResult.verdict ?? null
+      }
+      appendArchiveEvent(archiveDir, {
+        event: 'canary_completed',
+        round,
+        candidateId: record.id,
+        status: canaryAdmission.status,
+        promoted,
+        taskCount: config.canary.tasks.length,
+        repeats: config.canary.repeats,
+        reason: canaryAdmission.reason
+      })
+
+      if (!promoted) {
+        record.stage = 'canary'
+        if (canaryAdmission.status === 'error') {
+          record.status = 'error'
+          record.reason = `Canary error: ${canaryAdmission.reason}`
+          state.budgetUsed.consecutiveErrors += 1
+        } else {
+          record.status = 'rejected'
+          record.reason = `Canary rejected: ${canaryAdmission.reason}`
+          state.budgetUsed.consecutiveErrors = 0
+        }
+        finalizedEarly = true
       }
     }
-    state.budgetUsed.consecutiveErrors = 0
+
+    // Stage L2: full evaluation across all tasks and repeats
+    if (!finalizedEarly) {
+      currentStage = 'full'
+      const evalResults = []
+      for (const task of config.tasks) {
+        if (reusableCanaryResults.has(task.id)) {
+          evalResults.push(reusableCanaryResults.get(task.id))
+          continue
+        }
+        const entry = runTaskEvaluation({
+          state,
+          config,
+          task,
+          candidateName: candidateSpec.name,
+          baselineVariant,
+          candVariant,
+          repeats: config.repeats,
+          outTaskDir: taskDir(archiveDir, candidateSpec.name, task.id),
+          worktreesDir: taskWorktreesDir(archiveDir, candidateSpec.name, task.id),
+          tools
+        })
+        evalResults.push(entry)
+      }
+
+      const aggInput = evalResults.length === 1
+        ? evalResults[0].evalCompare
+        : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+      const aggReq = {
+        action: 'aggregate',
+        result: aggInput,
+        ...(config.aggregateConfig && { config: config.aggregateConfig })
+      }
+      const aggregateResult = tools.runEvalJson(aggReq)
+      writeJsonAtomic(join(candDir, 'eval-aggregate.json'), aggregateResult)
+
+      const candMetrics = extractCandidateMetrics(aggregateResult, candidateSpec.name)
+      const baseMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
+      if (baselineCandidate?.id === 'seed' && baselineCandidate.metrics === null && baseMetrics !== null) {
+        baselineCandidate.metrics = baseMetrics
+      }
+      const aggComp = Array.isArray(aggregateResult.comparisons)
+        ? aggregateResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
+        : null
+      const admission = admitCandidate(candMetrics, baseMetrics ?? baselineCandidate?.metrics ?? null, aggComp, config.admission)
+
+      record.status = admission.status
+      record.reason = admission.reason
+      record.metrics = candMetrics
+      record.aggregateVerdict = aggComp?.verdict ?? aggregateResult.verdict ?? null
+      if (hasTieredGating) record.stage = 'full'
+
+      if (config.reports.enabled) {
+        try {
+          record.reports = renderReports({
+            archiveDir,
+            candDir,
+            candidateId: candidateSpec.name,
+            aggregateResult,
+            evalResults,
+            formats: config.reports.formats,
+            tools
+          })
+        } catch (err) {
+          record.reportError = err.message
+          appendArchiveEvent(archiveDir, {
+            event: 'report_error',
+            round,
+            candidateId: record.id,
+            error: err.message
+          })
+        }
+      }
+      if (record.status === 'error') {
+        state.budgetUsed.consecutiveErrors += 1
+      } else {
+        state.budgetUsed.consecutiveErrors = 0
+      }
+    }
   } catch (err) {
     record.status = 'error'
+    if (hasTieredGating) record.stage = currentStage
     record.reason = err.message
     state.budgetUsed.consecutiveErrors += 1
   }
@@ -300,6 +628,7 @@ function evaluateCandidate({
     candidateId: record.id,
     parentId: record.parentId,
     status: record.status,
+    ...(record.stage !== undefined && { stage: record.stage }),
     reason: record.reason
   })
   return record
@@ -307,6 +636,9 @@ function evaluateCandidate({
 
 export function runCampaign(loadedConfig, { archiveDir, resume = false, tools }) {
   const { config, configHash, baseDir } = loadedConfig
+  if (config.preflight && typeof tools?.runPreflightCheck !== 'function') {
+    throw new Error('Campaign config specifies preflight checks, but tools.runPreflightCheck is not provided')
+  }
   const { dir, state, resumed } = createArchive(archiveDir, {
     campaign: config.campaign,
     ...(config.project !== undefined && { project: config.project }),
@@ -323,6 +655,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   }
 
   const existingIds = new Set(state.candidates.filter(c => c.status !== 'error').map(c => c.id))
+  const requiredReplayCalls = maxReplayCallsPerCandidate(config)
   let stopReason = 'completed'
 
   const canRunAnother = () => {
@@ -330,7 +663,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       stopReason = 'budget_exhausted'
       return false
     }
-    if (state.budgetUsed.replayCalls + config.tasks.length > config.budget.maxReplayCalls) {
+    if (state.budgetUsed.replayCalls + requiredReplayCalls > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
       return false
     }
@@ -349,7 +682,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       stopReason = 'budget_exhausted'
       break
     }
-    if (state.budgetUsed.replayCalls + config.tasks.length > config.budget.maxReplayCalls) {
+    if (state.budgetUsed.replayCalls + requiredReplayCalls > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
       break
     }
@@ -363,6 +696,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     }
     evaluateCandidate({
       archiveDir: dir,
+      baseDir,
       state,
       config,
       candidateSpec: spec,
@@ -447,6 +781,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
         }
         evaluateCandidate({
           archiveDir: dir,
+          baseDir,
           state,
           config,
           candidateSpec: {
