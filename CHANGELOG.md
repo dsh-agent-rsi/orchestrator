@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `budgetExhaustedDimension` (`BUDGET_EXHAUSTED_DIMENSIONS`: `"maxCandidates"` | `"maxReplayCalls"`) persisted on `state.json`, emitted in `campaign_finished` events, returned by `run` and `status`, rendered in `summary.md` when `stopReason === "budget_exhausted"`, and cleared to `null` on `--resume`.
+- Per-round `pairedBaselineMetrics` and `pairedDelta` (`computePairedDelta`, `summarizeSeedBaselines` exported from `index.mjs` / `archive.mjs`): recorded on full L2 Search evaluations (and exposed in `proposer-input.json` Search summaries) plus sanitized 7-field `pairedBaselineMetrics` / `pairedDelta` inside `record.validation` (no task IDs, sessionIds, or evaluator explain text).
+- `summary.md` leaderboard column `Paired Δ (vs Round Base)` and a cumulative multi-round paired seed baseline summary note alongside the canonical first-valid `seed` row.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
