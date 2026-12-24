@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 function ensureDir(dir) {
   mkdirSync(dir, { recursive: true })
@@ -412,7 +412,113 @@ function fmtSignedPp(value) {
   return `${sign}${pp.toFixed(1)}pp`
 }
 
-export function renderArchiveSummaryMd(state) {
+function isAnyPlatformAbsolute(p) {
+  return typeof p === 'string' && (isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\') || p.startsWith('/'))
+}
+
+function isInsideDir(parentDir, childPath) {
+  const rel = relative(resolve(parentDir), resolve(childPath))
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function isSafePathSegment(seg) {
+  return typeof seg === 'string' && seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('/') && !seg.includes('\\')
+}
+
+function resolveHoldoutReportPath(archiveDir, holdout) {
+  const dir = resolve(archiveDir)
+  const canonicalAbs = isSafePathSegment(holdout?.candidateId)
+    ? join(dir, 'holdout', holdout.candidateId, 'verification.json')
+    : null
+  const raw = typeof holdout?.reportPath === 'string' ? holdout.reportPath.trim() : ''
+
+  if (!raw) {
+    return canonicalAbs && existsSync(canonicalAbs) ? canonicalAbs : (holdout?.reportPath ?? null)
+  }
+
+  if (!isAnyPlatformAbsolute(raw)) {
+    const candidateAbs = resolve(dir, raw.replaceAll('\\', '/'))
+    if (isInsideDir(dir, candidateAbs)) {
+      if (existsSync(candidateAbs) || !(canonicalAbs && existsSync(canonicalAbs))) {
+        return candidateAbs
+      }
+      return canonicalAbs
+    }
+    return canonicalAbs ?? raw
+  }
+
+  if (isAbsolute(raw) && !(process.platform === 'win32' && raw.startsWith('/') && !raw.startsWith('//'))) {
+    const resolvedRaw = resolve(raw)
+    if (isInsideDir(dir, resolvedRaw) && existsSync(resolvedRaw)) {
+      return resolvedRaw
+    }
+  }
+
+  if (canonicalAbs && existsSync(canonicalAbs)) {
+    return canonicalAbs
+  }
+
+  const normalized = raw.replaceAll('\\', '/')
+  const marker = '/holdout/'
+  const idx = normalized.lastIndexOf(marker)
+  if (idx >= 0) {
+    const suffix = normalized.slice(idx + 1)
+    const rebased = resolve(dir, suffix)
+    if (isInsideDir(dir, rebased) && existsSync(rebased)) {
+      return rebased
+    }
+  }
+
+  if (canonicalAbs && !(isAbsolute(raw) && isInsideDir(dir, resolve(raw)))) {
+    return canonicalAbs
+  }
+
+  return raw
+}
+
+export function resolveHoldoutForArchive(archiveDir, holdout) {
+  if (!holdout || typeof holdout !== 'object') return holdout
+  return {
+    ...holdout,
+    reportPath: resolveHoldoutReportPath(archiveDir, holdout)
+  }
+}
+
+function encodeMdLinkDest(dest) {
+  return String(dest).replaceAll(' ', '%20').replaceAll('(', '%28').replaceAll(')', '%29')
+}
+
+function resolveArchiveReportTarget(rawPath, archiveDir) {
+  const dir = resolve(archiveDir)
+  const str = String(rawPath).trim()
+  if (!isAnyPlatformAbsolute(str)) {
+    const candidateAbs = resolve(dir, str.replaceAll('\\', '/'))
+    if (isInsideDir(dir, candidateAbs)) return candidateAbs
+  } else if (isAbsolute(str) && !(process.platform === 'win32' && str.startsWith('/') && !str.startsWith('//'))) {
+    const resolvedRaw = resolve(str)
+    if (isInsideDir(dir, resolvedRaw) && existsSync(resolvedRaw)) return resolvedRaw
+  }
+  const normalized = str.replaceAll('\\', '/')
+  const idx = normalized.lastIndexOf('/candidates/')
+  if (idx >= 0) {
+    const rebased = resolve(dir, normalized.slice(idx + 1))
+    if (isInsideDir(dir, rebased)) return rebased
+  }
+  return null
+}
+
+function formatReportLink(rawPath, archiveDir, outPath) {
+  if (archiveDir && outPath) {
+    const targetAbs = resolveArchiveReportTarget(rawPath, archiveDir)
+    if (targetAbs) {
+      const rel = relative(dirname(resolve(outPath)), targetAbs).replaceAll('\\', '/')
+      return encodeMdLinkDest(rel)
+    }
+  }
+  return encodeMdLinkDest(String(rawPath).replaceAll('\\', '/'))
+}
+
+export function renderArchiveSummaryMd(state, { archiveDir = null, outPath = null } = {}) {
   const frontierSet = new Set(state.frontierIds ?? [])
   const hasStages = state.candidates.some(c => c.stage !== undefined)
   const hasPairedDeltas = state.candidates.some(c => c.pairedDelta || c.pairedBaselineMetrics)
@@ -507,7 +613,7 @@ export function renderArchiveSummaryMd(state) {
   if (withReports.length > 0) {
     lines.push('', '## Reports', '')
     for (const c of withReports) {
-      const links = Object.entries(c.reports).map(([k, p]) => `[${k}](${p})`).join(' · ')
+      const links = Object.entries(c.reports).map(([k, p]) => `[${k}](${formatReportLink(p, archiveDir, outPath)})`).join(' · ')
       lines.push(`- **${c.id}**: ${links}`)
     }
   }

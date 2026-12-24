@@ -6,10 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
 ### Added
 - `budgetExhaustedDimension` (`BUDGET_EXHAUSTED_DIMENSIONS`: `"maxCandidates"` | `"maxReplayCalls"`) persisted on `state.json`, emitted in `campaign_finished` events, returned by `run` and `status`, rendered in `summary.md` when `stopReason === "budget_exhausted"`, and cleared to `null` on `--resume`.
 - Per-round `pairedBaselineMetrics` and `pairedDelta` (`computePairedDelta`, `summarizeSeedBaselines` exported from `index.mjs` / `archive.mjs`): recorded on full L2 Search evaluations (and exposed in `proposer-input.json` Search summaries) plus sanitized 7-field `pairedBaselineMetrics` / `pairedDelta` inside `record.validation` (no task IDs, sessionIds, or evaluator explain text).
 - `summary.md` leaderboard column `Paired Δ (vs Round Base)` and a cumulative multi-round paired seed baseline summary note alongside the canonical first-valid `seed` row.
+- `resolveHoldoutForArchive` helper exported from `archive.mjs` and `index.mjs`.
+
+### Fixed
+- Fixed relocated archive `holdout.reportPath`: v1 (`loop.mjs`) and v2 (`ledger.mjs`) archives now persist portable archive-relative POSIX paths (`holdout/<candidateId>/verification.json`) on disk while `run`, `verify` (and `--out`), and `status` resolve `holdout.reportPath` against the current archive directory (also rebasing stale POSIX/Windows/external legacy absolute paths and confining relative traversal).
+- Fixed `dsh-orchestrator report --archive <DIR> --out <FILE>` emitting broken report links when `--out` lives outside the archive root: `renderArchiveSummaryMd(state, { archiveDir, outPath })` now normalizes and rewrites `## Reports` links relative to `dirname(outPath)` (including rebasing stale Windows/POSIX `/candidates/` paths and encoding spaces/parentheses).
 
 ## [0.4.0] - 2026-12-24
 

@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse as parseYaml } from 'yaml'
 import {
@@ -31,6 +31,7 @@ import {
   probeBwrapAvailable,
   queryLedger,
   registerCandidate,
+  resolveHoldoutForArchive,
   runCampaign,
   runEvalStep,
   runPreflightCheck,
@@ -5542,6 +5543,183 @@ test('regression: multi-round paired baseline/delta tracking preserves canonical
     assert.match(summaryMd, /\+25\.0pp \(vs 50\.0%\)/)
     assert.match(summaryMd, /0\.0pp \(vs 75\.0%\)/)
     assert.match(summaryMd, /across 2 paired seed round\(s\), pass rate averaged 62\.5% \(range 50\.0%–75\.0%\)/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('relocated archives resolve holdout.reportPath and report --out rewrites report links', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-paths-'))
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    const holdoutSpecPath = join(dir, 'holdout-eval.yaml')
+    writeFileSync(specPath, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: status\n    equals: completed\n', 'utf8')
+    writeFileSync(holdoutSpecPath, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: status\n    equals: completed\n', 'utf8')
+
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'reloc-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: specPath }],
+      candidates: [{ name: 'cand-1', variant: { system: 'S1' } }],
+      holdout: {
+        tasks: [{ id: 'h1', sessionId: 'sh1', at: 1, spec: holdoutSpecPath }]
+      },
+      admission: { mode: 'improve_or_maintain' },
+      budget: { maxCandidates: 2, maxReplayCalls: 10 }
+    })
+
+    const fakeTools = {
+      runReplayJson: req => ({
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/replay',
+        action: 'compare',
+        parent: req.id,
+        arms: [{ name: 'baseline' }, { name: req.variants[1].name }]
+      }),
+      runEvalJson: req => {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: req.result.parent === 'sh1' ? 'h1' : 't1',
+            candName: req.result.arms[1].name,
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1 },
+            arms: [],
+            comparisons: []
+          }
+        }
+        const candName = req.result.candName
+        return makeFakeAggregate(candName, { passRate: 1, basePassRate: 0.5 })
+      },
+      runReader: (_a, { out }) => (writeFileSync(out, 'report content'), out)
+    }
+
+    const origArchive = join(dir, 'orig-archive')
+    const runRes = runCampaign(cfg, { archiveDir: origArchive, tools: fakeTools })
+    assert.equal(runRes.stopReason, 'completed')
+    assert.equal(runRes.holdout.status, 'admitted')
+    assert.equal(runRes.holdout.reportPath, join(origArchive, 'holdout', 'cand-1', 'verification.json'))
+
+    // On-disk state.json & verification.json must store portable archive-relative POSIX path
+    const storedState = JSON.parse(readFileSync(join(origArchive, 'state.json'), 'utf8'))
+    assert.equal(storedState.holdout.reportPath, 'holdout/cand-1/verification.json')
+    const storedVerification = JSON.parse(readFileSync(join(origArchive, 'holdout', 'cand-1', 'verification.json'), 'utf8'))
+    assert.equal(storedVerification.reportPath, 'holdout/cand-1/verification.json')
+
+    // Move archive and delete original directory
+    const movedArchive = join(dir, 'moved-archive')
+    cpSync(origArchive, movedArchive, { recursive: true })
+    rmSync(origArchive, { recursive: true, force: true })
+    const movedVerifyPath = join(movedArchive, 'holdout', 'cand-1', 'verification.json')
+
+    const statusRes = runCli(['status', '--archive', movedArchive])
+    assert.equal(statusRes.status, 0, statusRes.stderr)
+    const statusBody = JSON.parse(statusRes.stdout)
+    assert.equal(statusBody.holdout.reportPath, movedVerifyPath)
+    assert.equal(existsSync(statusBody.holdout.reportPath), true)
+
+    // Legacy compatibility: stale POSIX temp path, stale Windows path, and external existing copy
+    const externalCopy = join(dir, 'external-verification.json')
+    writeFileSync(externalCopy, JSON.stringify({ stale: true }), 'utf8')
+    for (const stalePath of [
+      '/tmp/deleted-temp-archive/holdout/cand-1/verification.json',
+      'C:\\Users\\test\\Temp\\archive\\holdout\\cand-1\\verification.json',
+      externalCopy
+    ]) {
+      const stateCopy = JSON.parse(readFileSync(join(movedArchive, 'state.json'), 'utf8'))
+      stateCopy.holdout.reportPath = stalePath
+      writeFileSync(join(movedArchive, 'state.json'), JSON.stringify(stateCopy, null, 2), 'utf8')
+      const legacyStatus = runCli(['status', '--archive', movedArchive])
+      assert.equal(legacyStatus.status, 0, legacyStatus.stderr)
+      assert.equal(JSON.parse(legacyStatus.stdout).holdout.reportPath, movedVerifyPath)
+    }
+
+    // Backslash relative traversal must stay confined to canonical path when verification.json is absent
+    assert.equal(
+      resolveHoldoutForArchive(dir, { candidateId: 'no-such-cand', reportPath: '..\\..\\outside\\secret.json' }).reportPath,
+      join(dir, 'holdout', 'no-such-cand', 'verification.json')
+    )
+
+    // Restore relative path and test default report vs nested custom --out report links
+    writeFileSync(join(movedArchive, 'state.json'), JSON.stringify(storedState, null, 2), 'utf8')
+    const defaultReportRes = runCli(['report', '--archive', movedArchive])
+    assert.equal(defaultReportRes.status, 0, defaultReportRes.stderr)
+    const defaultMd = readFileSync(join(movedArchive, 'summary.md'), 'utf8')
+    assert.match(defaultMd, /\]\(candidates\/cand-1\/reports\/aggregate\.html\)/)
+
+    // Stale Windows absolute report path in state.candidates[].reports rebases cleanly on POSIX
+    const winReportState = JSON.parse(readFileSync(join(movedArchive, 'state.json'), 'utf8'))
+    winReportState.candidates.find(c => c.id === 'cand-1').reports['aggregate.html'] = 'C:\\Temp\\old-archive\\candidates\\cand-1\\reports\\aggregate.html'
+    writeFileSync(join(movedArchive, 'state.json'), JSON.stringify(winReportState, null, 2), 'utf8')
+    const nestedOut = join(dir, 'reports', 'nested', 'result.md')
+    const customReportRes = runCli(['report', '--archive', movedArchive, '--out', nestedOut])
+    assert.equal(customReportRes.status, 0, customReportRes.stderr)
+    const customMd = readFileSync(nestedOut, 'utf8')
+    const reportsSection = customMd.split('## Reports')[1] ?? ''
+    const linkMatches = [...reportsSection.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)]
+    assert.ok(linkMatches.length >= 2, `expected report links in: ${reportsSection}`)
+    for (const match of linkMatches) {
+      const target = resolve(dirname(nestedOut), decodeURI(match[1]))
+      assert.equal(existsSync(target), true, `broken report link ${match[1]} -> ${target}`)
+    }
+    writeFileSync(join(movedArchive, 'state.json'), JSON.stringify(storedState, null, 2), 'utf8')
+
+    // Also verify v2 ledger archive (verifyLedgerHoldout) stores relative path & resolves after move
+    const v2Orig = join(dir, 'v2-orig')
+    initLedger(cfg, { archiveDir: v2Orig, workspaceMode: 'ephemeral' })
+    registerCandidate(v2Orig, { name: 'cand-v2', variant: { system: 'V2' } })
+    const v2HoldoutPath = join(dir, 'v2-holdout.yaml')
+    writeFileSync(v2HoldoutPath, `version: 1\ntasks:\n  - id: h2\n    sessionId: sh2\n    at: 1\n    spec: ${holdoutSpecPath}\n`, 'utf8')
+    const v2Tools = {
+      runReplayJson: req => ({
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/replay',
+        action: 'compare',
+        parent: req.id,
+        arms: [
+          { name: 'baseline', status: 'completed', model: { model: 'deepseek-chat', provider: 'deepseek' } },
+          { name: req.variants[1].name, status: 'completed', model: { model: 'deepseek-chat', provider: 'deepseek' } }
+        ]
+      }),
+      runEvalJson: req => {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: 'h2',
+            candName: req.result.arms[1].name,
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1 },
+            arms: [],
+            comparisons: []
+          }
+        }
+        return makeFakeAggregate(req.result.candName, { passRate: 1, basePassRate: 0.5 })
+      }
+    }
+    const v2VerifyOut = join(dir, 'v2-verify-out.json')
+    const v2VerifyRes = verifyHoldout(v2Orig, v2HoldoutPath, {
+      candidateId: 'cand-v2',
+      outPath: v2VerifyOut,
+      tools: v2Tools
+    })
+    assert.equal(v2VerifyRes.reportPath, join(v2Orig, 'holdout', 'cand-v2', 'verification.json'))
+    const v2WrittenOut = JSON.parse(readFileSync(v2VerifyOut, 'utf8'))
+    assert.equal(v2WrittenOut.reportPath, v2VerifyRes.reportPath)
+    const v2State = JSON.parse(readFileSync(join(v2Orig, 'state.json'), 'utf8'))
+    assert.equal(v2State.holdout.reportPath, 'holdout/cand-v2/verification.json')
+
+    const v2Moved = join(dir, 'v2-moved')
+    cpSync(v2Orig, v2Moved, { recursive: true })
+    rmSync(v2Orig, { recursive: true, force: true })
+    const v2Status = runCli(['status', '--archive', v2Moved])
+    assert.equal(v2Status.status, 0, v2Status.stderr)
+    assert.equal(JSON.parse(v2Status.stdout).holdout.reportPath, join(v2Moved, 'holdout', 'cand-v2', 'verification.json'))
+    assert.equal(existsSync(JSON.parse(v2Status.stdout).holdout.reportPath), true)
+    assert.equal(resolveHoldoutForArchive(v2Moved, { candidateId: 'cand-v2', reportPath: 'holdout/cand-v2/verification.json' }).reportPath, join(v2Moved, 'holdout', 'cand-v2', 'verification.json'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

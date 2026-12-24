@@ -19,9 +19,9 @@
 | `export` | `--archive <DIR> --out <DIR>`（可选 `--candidate <ID>`） | **仅宿主机。** 校验快照完整性并导出可移植 `bundle.json` + `harness/`（含完整 DAG `lineage`） |
 | `serve` | `--archive <DIR>`（`--stdio` 或 `--socket <PATH>`） | **仅宿主机。** 启动 Role ② 实验控制器 RPC 服务，强制执行 `AGENT_ALLOWED_ACTIONS = ['register', 'eval-step', 'query', 'diff-candidates']` 白名单并拦截任何二进制/路径覆盖 |
 | `agent-exec` | `--archive <DIR> --command <CMD>`（可选 `--timeout-ms N`、`--sandbox-mode`） | **仅宿主机。** 在 `bwrap`（或未开启 `requireIsolation` 时的清洗环境回退沙箱）内启动 Role ① 研究智能体，并通过 `DSH_RSI_CONTROLLER_SOCKET` 接入进程内 Role ② 控制器 |
-| `verify` | `--archive <DIR> --holdout <FILE>`（可选 `--candidate <ID>`、`--out <FILE>`、`--replay-timeout-ms N`、`--eval-timeout-ms N`） | **仅宿主机。** 独立执行搜索后留出集验收，固定与 **Fresh Seed** 基线配对重放（在 v2 账本上经 `verifyLedgerHoldout` 执行 `bwrap` 隔离、自动 `sessionHoldoutFreeze`、运行时模型一致性校验、Token/USD 成本结算与 `vault/` 独立落盘；绝不修改 `frontierIds` 或 `bestCandidateId`） |
-| `status` | `--archive <DIR>`（可选 `--include-internal-errors` / `--debug`（JSON：`includeInternalErrors`）） | 读取 `state.json` 返回进度、`stopReason`、`budgetExhaustedDimension`（如有）、前沿、候选列表（默认剥离 `internalError`）及可选 `holdout` 摘要 |
-| `report` | `--archive <DIR>`（可选 `--out <FILE>`） | 根据 Archive 状态重新生成 `summary.md`（包含 `budgetExhaustedDimension`、`Paired Δ (vs Round Base)` 列及多轮配对 Seed 基线汇总说明） |
+| `verify` | `--archive <DIR> --holdout <FILE>`（可选 `--candidate <ID>`、`--out <FILE>`、`--replay-timeout-ms N`、`--eval-timeout-ms N`） | **仅宿主机。** 独立执行搜索后留出集验收，固定与 **Fresh Seed** 基线配对重放（在 v2 账本上经 `verifyLedgerHoldout` 执行 `bwrap` 隔离、自动 `sessionHoldoutFreeze`、运行时模型一致性校验、Token/USD 成本结算与 `vault/` 独立落盘；绝不修改 `frontierIds` 或 `bestCandidateId`；落盘 `holdout/<id>/verification.json` 与 `state.json` 时保存可迁移的归档相对路径，并在返回值及 `--out` 中解析为当前归档绝对路径） |
+| `status` | `--archive <DIR>`（可选 `--include-internal-errors` / `--debug`（JSON：`includeInternalErrors`）） | 读取 `state.json` 返回进度、`stopReason`、`budgetExhaustedDimension`（如有）、前沿、候选列表（默认剥离 `internalError`）及可选 `holdout` 摘要（`holdout.reportPath` 会按当前归档目录实时解析，兼容已迁移与旧版归档） |
+| `report` | `--archive <DIR>`（可选 `--out <FILE>`） | 根据 Archive 状态重新生成 `summary.md`（包含 `budgetExhaustedDimension`、`Paired Δ (vs Round Base)` 列、多轮配对 Seed 基线汇总说明；指定自定义 `--out` 时自动按目标文件目录重写相对报告链接） |
 
 当环境变量中存在 `DSH_RSI_CONTROLLER_SOCKET` 时，`dsh-orchestrator` 会自动通过控制器 Socket 转发研究智能体发起的动作请求。
 

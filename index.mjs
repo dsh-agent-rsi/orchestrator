@@ -59,6 +59,7 @@ export {
   extractCandidateMetrics,
   loadArchive,
   renderArchiveSummaryMd,
+  resolveHoldoutForArchive,
   selectBestCandidate,
   selectParent,
   summarizeSeedBaselines

@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { loadArchive, renderArchiveSummaryMd, writeTextAtomic } from './archive.mjs'
+import { loadArchive, renderArchiveSummaryMd, resolveHoldoutForArchive, writeTextAtomic } from './archive.mjs'
 import { ACTIONS, assertNonEmptyString, isPlainObject, loadCampaignConfig } from './config.mjs'
 import { discoverProjectTargets, discoverTargets } from './discover.mjs'
 import {
@@ -452,7 +452,7 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
       frontierIds: state.frontierIds,
       budgetUsed: state.budgetUsed,
       candidateCount: state.candidates.length,
-      ...(state.holdout !== undefined && { holdout: state.holdout }),
+      ...(state.holdout !== undefined && { holdout: resolveHoldoutForArchive(dir, state.holdout) }),
       candidates: sanitizeCandidatesForCli(state.candidates, Boolean(rawInput.includeInternalErrors))
     }
   }
@@ -460,8 +460,8 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
   if (action === 'report') {
     assertNonEmptyString(rawInput.archive, 'archive')
     const { dir, state } = loadArchive(rawInput.archive)
-    const markdown = renderArchiveSummaryMd(state)
     const outPath = rawInput.out ? resolve(rawInput.out) : join(dir, 'summary.md')
+    const markdown = renderArchiveSummaryMd(state, { archiveDir: dir, outPath })
     writeTextAtomic(outPath, markdown)
     return {
       schemaVersion: 1,

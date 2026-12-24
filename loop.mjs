@@ -13,6 +13,7 @@ import {
   holdoutTaskDir,
   loadArchive,
   renderArchiveSummaryMd,
+  resolveHoldoutForArchive,
   saveArchiveState,
   selectBestCandidate,
   selectParent,
@@ -1227,6 +1228,8 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
     : admission.reason
 
+  const absReportPath = join(holdoutDir, 'verification.json')
+  const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
   const result = {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/orchestrator',
@@ -1244,16 +1247,18 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     observedModels: modelCheck.observedModels,
     ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
     verifiedAt: new Date().toISOString(),
-    reportPath: join(holdoutDir, 'verification.json')
+    reportPath: relReportPath
   }
-  writeJsonAtomic(result.reportPath, result)
+  const resolvedResult = resolveHoldoutForArchive(dir, result)
+  writeJsonAtomic(absReportPath, result)
   if (outPath) {
-    writeJsonAtomic(outPath, result)
+    writeJsonAtomic(outPath, resolvedResult)
   }
 
   state.holdout = result
   saveArchiveState(dir, state)
-  writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(state))
+  const summaryPath = join(dir, 'summary.md')
+  writeTextAtomic(summaryPath, renderArchiveSummaryMd(state, { archiveDir: dir, outPath: summaryPath }))
   appendArchiveEvent(dir, {
     event: 'holdout_verified',
     candidateId: targetId,
@@ -1264,7 +1269,7 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     repeats: result.repeats,
     reason: result.reason
   })
-  return result
+  return resolvedResult
 }
 
 export function runCampaign(loadedConfig, { archiveDir, resume = false, tools }) {
@@ -1552,8 +1557,9 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           } else if (err?.code === 'HARNESS_SNAPSHOT_TAMPERED') {
             stopReason = 'harness_tampered'
           } else {
-            const reportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
-            mkdirSync(dirname(reportPath), { recursive: true })
+            const absReportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
+            const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
+            mkdirSync(dirname(absReportPath), { recursive: true })
             state.holdout = {
               schemaVersion: 1,
               producer: 'dsh-agent-rsi/orchestrator',
@@ -1568,17 +1574,18 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
               baselineMetrics: null,
               aggregateVerdict: null,
               verifiedAt: new Date().toISOString(),
-              reportPath
+              reportPath: relReportPath
             }
-            writeJsonAtomic(reportPath, state.holdout)
+            writeJsonAtomic(absReportPath, state.holdout)
             appendArchiveEvent(dir, { event: 'holdout_error', candidateId: state.bestCandidateId, error: err.message })
           }
         }
       } else {
         // Holdout definition/spec changed or candidate changed, and budget cannot cover re-verification;
         // overwrite any stale prior admitted verdict so consumers never trust outdated holdout results.
-        const reportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
-        mkdirSync(dirname(reportPath), { recursive: true })
+        const absReportPath = join(dir, 'holdout', state.bestCandidateId, 'verification.json')
+        const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
+        mkdirSync(dirname(absReportPath), { recursive: true })
         state.holdout = {
           schemaVersion: 1,
           producer: 'dsh-agent-rsi/orchestrator',
@@ -1593,9 +1600,9 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           baselineMetrics: null,
           aggregateVerdict: null,
           verifiedAt: new Date().toISOString(),
-          reportPath
+          reportPath: relReportPath
         }
-        writeJsonAtomic(reportPath, state.holdout)
+        writeJsonAtomic(absReportPath, state.holdout)
         appendArchiveEvent(dir, {
           event: 'holdout_unverified',
           candidateId: state.bestCandidateId,
@@ -1612,7 +1619,8 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   state.finishedAt = new Date().toISOString()
   updateFrontierAndBest(state)
   saveArchiveState(dir, state)
-  writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(state))
+  const summaryPath = join(dir, 'summary.md')
+  writeTextAtomic(summaryPath, renderArchiveSummaryMd(state, { archiveDir: dir, outPath: summaryPath }))
   appendArchiveEvent(dir, {
     event: 'campaign_finished',
     status: state.status,
@@ -1634,8 +1642,8 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     frontierIds: state.frontierIds,
     budgetUsed: state.budgetUsed,
     candidateCount: state.candidates.length,
-    summaryPath: join(dir, 'summary.md'),
-    ...(state.holdout !== undefined && { holdout: state.holdout }),
+    summaryPath,
+    ...(state.holdout !== undefined && { holdout: resolveHoldoutForArchive(dir, state.holdout) }),
     candidates: state.candidates
   }
 }

@@ -23,6 +23,7 @@ import {
   extractCandidateMetrics,
   readJson,
   renderArchiveSummaryMd,
+  resolveHoldoutForArchive,
   selectBestCandidate,
   writeJsonAtomic,
   writeTextAtomic
@@ -811,7 +812,8 @@ function syncLedgerViews(archiveDir, ledger) {
     ...(ledger.holdout !== undefined && { holdout: ledger.holdout })
   }
   writeJsonAtomic(join(dir, 'state.json'), hostState)
-  writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(hostState))
+  const summaryPath = join(dir, 'summary.md')
+  writeTextAtomic(summaryPath, renderArchiveSummaryMd(hostState, { archiveDir: dir, outPath: summaryPath }))
   return { publicState, hostState }
 }
 
@@ -3300,7 +3302,8 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
 
     const hostHoldoutDir = join(dir, 'holdout', prepared.targetId)
     mkdirSync(hostHoldoutDir, { recursive: true })
-    const reportPath = join(hostHoldoutDir, 'verification.json')
+    const absReportPath = join(hostHoldoutDir, 'verification.json')
+    const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
     const result = {
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/orchestrator',
@@ -3326,12 +3329,13 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         observedBatchUsd: Number(batchObservedUsd.toFixed(8))
       },
       verifiedAt: new Date().toISOString(),
-      reportPath
+      reportPath: relReportPath
     }
+    const resolvedResult = resolveHoldoutForArchive(dir, result)
 
     writeJsonAtomic(join(vaultHoldoutDir, 'verification.json'), result)
-    writeJsonAtomic(reportPath, result)
-    if (outPath) writeJsonAtomic(outPath, result)
+    writeJsonAtomic(absReportPath, result)
+    if (outPath) writeJsonAtomic(outPath, resolvedResult)
 
     ledger.holdout = result
     syncLedgerViews(dir, ledger)
@@ -3345,7 +3349,7 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
       repeats: result.repeats,
       reason: result.reason
     })
-    return result
+    return resolvedResult
   })
 }
 

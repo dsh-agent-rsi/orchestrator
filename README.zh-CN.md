@@ -96,8 +96,8 @@ dsh-orchestrator report --archive ./archive
 | `discover` | 支持 `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end`（默认 `auto`：`before_delegation` → `task_start` → `last_end`），支持单条 `--record` 或批量 `--project <NAME>`；并结合 `dsh-replay inspect --tree` 与 `subagentCheckpoints` 识别子代理隔离重放目标及 `accountingComplete` / `concurrentWriters` 风险。 |
 | `run` | 按不可变 Harness 快照、`mutation` 信赖域、L0 `preflight`、L1 `canary`、L2 全量搜索、脱敏 L3 `validation` 及可选 Fresh-Seed `holdout` 验收执行静态候选或外部 `proposer` 循环，支持 `--resume` 断点续跑。 |
 | `verify` | 对既有 Archive 独立执行 Fresh-Seed `holdout` 验收（`verification.json` / `holdoutHash`），不重开搜索也不泄露留出集任务细节。 |
-| `status` | 读取 `state.json`，返回活动进度、Pareto 前沿 ID 与候选摘要（默认过滤 `internalError`，显式传 `--include-internal-errors` / `--debug` 才输出）。 |
-| `report` | 从归档状态渲染 `summary.md`（支持 `--out <FILE>` 指定输出路径）。 |
+| `status` | 读取 `state.json`，返回活动进度、Pareto 前沿 ID、`budgetExhaustedDimension` 与候选摘要（`holdout.reportPath` 按当前归档目录解析，兼容已迁移与旧版归档；默认过滤 `internalError`，显式传 `--include-internal-errors` / `--debug` 才输出）。 |
+| `report` | 从归档状态渲染 `summary.md`（支持 `--out <FILE>` 指定输出路径，并自动按目标文件目录重写 `## Reports` 下的相对链接）。 |
 
 ## 信赖域、分层筛选与归档
 

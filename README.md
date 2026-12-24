@@ -96,8 +96,8 @@ dsh-orchestrator report --archive ./archive
 | `discover` | Recommend a root checkpoint via `--strategy auto\|before_delegation\|task_start\|before_failure\|last_end` (default `auto`: `before_delegation` → `task_start` → `last_end`), either for one `--record` or in batch via `--project <NAME>`, and join `dsh-replay inspect --tree` with `subagentCheckpoints` plus `accountingComplete` and `concurrentWriters` warnings. |
 | `run` | Execute static `candidates[]` batches or iterative external `proposer` loops through immutable harness snapshots, `mutation` trust region checks, L0 `preflight`, L1 `canary`, L2 full search, sanitized L3 `validation`, and optional post-search Fresh-Seed `holdout` verification with `--resume` support. |
 | `verify` | Run standalone Fresh-Seed `holdout` verification against an existing archive (`verification.json` / `holdoutHash`) without reopening search or leaking holdout task details. |
-| `status` | Read `state.json` and return campaign progress, Pareto frontier IDs, and candidate summaries (`internalError` is stripped by default unless `--include-internal-errors` / `--debug` is passed). |
-| `report` | Render `summary.md` from archive state (optionally writing to `--out <FILE>`). |
+| `status` | Read `state.json` and return campaign progress, Pareto frontier IDs, `budgetExhaustedDimension`, and candidate summaries (`holdout.reportPath` is resolved against the current archive dir for relocated/legacy archives; `internalError` is stripped by default unless `--include-internal-errors` / `--debug` is passed). |
+| `report` | Render `summary.md` from archive state (optionally writing to `--out <FILE>`, automatically rewriting `## Reports` links relative to the output file's directory). |
 
 ## Trust region, tiered screening & archive
 
