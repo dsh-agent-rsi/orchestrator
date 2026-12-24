@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- Dual-view append-only `archiveVersion: 2` ledger (`ledger.mjs`, separating private `vault/` state from read-only `public/` projections) and formal `DESIGN.md` charter.
+- Atomic programmable lab API (`init`, `register`, `eval-step`, `query`, `diff-candidates`, `serve` JSON v1 RPC, `agent-exec`, `export`) supporting multi-parent `parentIds`, A/A calibration (`--calibration`), incremental `mergePriorRuns`, and 4-tier `comparability` (`canonical_full`, `subset_paired`, `insufficient_evidence`, `incomparable`).
+- Persistent, `inherit`, and `ephemeral` Git `research-workspace` lineage modes for cross-session and cross-task research accumulation.
+- Four-role Linux `bwrap` sandbox (`sandbox.mjs`) with fail-closed `sandbox.requireIsolation` (`--require-isolation`, `ISOLATION_REQUIRED`) and dataset-bound non-resettable `validation` quota registry.
+- Two-phase `Reserve -> Settle` budget ledger with peak-aware token/USD reservations, live between-task cap halting, `budget.overage`, `budget.guarantee` (tracking `tokenAccountingComplete` independently of pricing), and 4-bucket honest cost accounting.
+- Observed runtime model consistency (`MODEL_CONSISTENCY_STATUSES`, `evaluateBatchModelConsistency`, `canonicalObservedModel`/`Provider` locking) enforced across Search, Validation, and Holdout.
+- Unified v2 `verifyLedgerHoldout` enforcing `requireIsolation`, automatic `sessionHoldoutFreeze`, model consistency, and vault-only cost settlement.
+- Search-only `searchTaskSummaries` in Mode A `proposer-input.json`.
+
+### Changed
+- Aligned bilingual `README` and `PROTOCOL` documentation with AI-first Mode A / Mode B architecture and corrected `verify --holdout` CLI flag documentation.
+
+### Fixed
+- Failed closed with `ISOLATION_REQUIRED` for non-`bwrap` backends when `sandbox.requireIsolation=true` (covering unimplemented `container` image wrappers and `init --resume`) and rejected unsupported `container` execution under `useSandbox=true`.
+- Propagated locked `canonicalObservedModel`/`Provider` into `evaluateBatchModelConsistency`, excluded `incomparable` experiments from `mergePriorRuns`, and rejected `validation` on `crossArmModelDrift` (matching Holdout).
+- Moved `aggregate` calls inside the inner `try/catch` and reused shared arm/judge cost-settlement helpers so `aggregate` failures and outer fallback catches settle full USD, buckets, peaks, and overage metadata.
+- Refreshed live `vault/ledger.json` settled and active-reservation totals between tasks to avoid stale baselines across concurrent host `eval-step` processes.
+- Made `v0.4` tests hermetic for standalone CI and `prepublishOnly`.
+
 ## [0.3.2] - 2026-12-23
 
 ### Fixed
