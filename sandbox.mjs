@@ -51,31 +51,37 @@ export function probeContainerRuntime() {
   return null
 }
 
-export function detectSandboxBackend(requestedMode = 'auto') {
+export function detectSandboxBackend(requestedMode = 'auto', { requireIsolation = false } = {}) {
   if (!SANDBOX_MODES.includes(requestedMode)) {
     throw new Error(`Invalid sandbox mode "${String(requestedMode)}": expected one of ${SANDBOX_MODES.join(', ')}`)
   }
+  let result
   if (requestedMode === 'unsafe_local') {
-    return { backend: 'unsafe_local', isolationLevel: 'process_untrusted' }
-  }
-  if (requestedMode === 'bwrap') {
+    result = { backend: 'unsafe_local', isolationLevel: 'process_untrusted' }
+  } else if (requestedMode === 'bwrap') {
     if (!probeBwrapAvailable()) {
       throw new Error('Sandbox mode "bwrap" requested, but bubblewrap (bwrap) user/mount namespaces are unavailable on this host')
     }
-    return { backend: 'bwrap', isolationLevel: 'bwrap_namespace' }
-  }
-  if (requestedMode === 'container') {
+    result = { backend: 'bwrap', isolationLevel: 'bwrap_namespace' }
+  } else if (requestedMode === 'container') {
     const containerBin = probeContainerRuntime()
     if (!containerBin) {
       throw new Error('Sandbox mode "container" requested, but neither podman nor docker is available on this host')
     }
-    return { backend: 'container', isolationLevel: 'container', containerBin }
+    result = { backend: 'container', isolationLevel: 'container', containerBin }
+  } else if (probeBwrapAvailable()) {
+    result = { backend: 'bwrap', isolationLevel: 'bwrap_namespace' }
+  } else {
+    result = { backend: 'unsafe_local', isolationLevel: 'process_untrusted' }
   }
-  // auto
-  if (probeBwrapAvailable()) {
-    return { backend: 'bwrap', isolationLevel: 'bwrap_namespace' }
+  if (requireIsolation === true && result.backend !== 'bwrap') {
+    const err = new Error(
+      `Sandbox isolation is required (sandbox.requireIsolation=true), but resolved backend "${result.backend}" does not provide enforced OS isolation yet. Use a Linux host with bubblewrap (bwrap) or explicitly set sandbox.requireIsolation=false for local debugging.`
+    )
+    err.code = 'ISOLATION_REQUIRED'
+    throw err
   }
-  return { backend: 'unsafe_local', isolationLevel: 'process_untrusted' }
+  return result
 }
 
 export function buildSanitizedEnv(baseEnv = process.env, { role, scratchTmpDir, extraEnv = {} } = {}) {
@@ -595,6 +601,7 @@ export async function runAgentInSandbox({
   workspaceDir,
   ephemeral = false,
   sandboxMode = 'auto',
+  requireIsolation = false,
   maskedFiles = [],
   command,
   timeoutMs = 600000,
@@ -603,7 +610,7 @@ export async function runAgentInSandbox({
 }) {
   const resolvedArchive = resolve(archiveDir)
   const publicDir = join(resolvedArchive, 'public')
-  const detected = detectSandboxBackend(sandboxMode)
+  const detected = detectSandboxBackend(sandboxMode, { requireIsolation })
   const { scratchRoot, scratchTmp, maskFile } = createScratchSandboxArea('dsh-rsi-agent-')
   const ephemeralWsDir = ephemeral ? mkdtempSync(join(tmpdir(), 'dsh-rsi-eph-ws-')) : null
   const activeWorkspace = ephemeralWsDir ?? resolve(workspaceDir)

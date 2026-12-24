@@ -3,6 +3,7 @@ export {
   ADMISSION_MODES,
   AGENT_ALLOWED_ACTIONS,
   BASELINE_MODES,
+  BUDGET_GUARANTEE_LEVELS,
   CANDIDATE_STAGES,
   CANDIDATE_STATUSES,
   COMPARABILITY_LEVELS,
@@ -10,6 +11,7 @@ export {
   EXECUTION_MODES,
   EXPERIMENT_SPLITS,
   ISOLATION_LEVELS,
+  MODEL_CONSISTENCY_STATUSES,
   PREFLIGHT_FORMATS,
   PREFLIGHT_WHEN,
   PROJECT_ID_RE,
@@ -23,6 +25,9 @@ export {
   VARIANT_FIELDS,
   WORKSPACE_MODES,
   computeUsageCostUsd,
+  evaluateArmModelConsistency,
+  evaluateBatchModelConsistency,
+  extractObservedModelInfo,
   hashObject,
   loadCampaignConfig,
   loadHoldoutConfig,
@@ -56,7 +61,7 @@ export {
   selectParent
 } from './archive.mjs'
 export { DISCOVER_STRATEGIES, discoverProjectTargets, discoverTargets } from './discover.mjs'
-export { admitCandidate, effectiveVariant, runCampaign, runPreflightStage, verifyHoldout } from './loop.mjs'
+export { admitCandidate, effectiveVariant, runCampaign, runPreflightStage } from './loop.mjs'
 export {
   diffCandidates,
   exportCandidate,
@@ -64,7 +69,9 @@ export {
   initLedger,
   queryLedger,
   registerCandidate,
-  runEvalStep
+  runEvalStep,
+  verifyHoldout,
+  verifyLedgerHoldout
 } from './ledger.mjs'
 export {
   buildBwrapArgs,

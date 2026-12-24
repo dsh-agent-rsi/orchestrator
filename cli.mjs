@@ -12,9 +12,10 @@ import {
   initLedger,
   queryLedger,
   registerCandidate,
-  runEvalStep
+  runEvalStep,
+  verifyHoldout
 } from './ledger.mjs'
-import { runCampaign, verifyHoldout } from './loop.mjs'
+import { runCampaign } from './loop.mjs'
 import {
   runAgentInSandbox,
   sendControllerRpc,
@@ -29,7 +30,7 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   validate --config <FILE>
   discover (--id <SESSION_ID> [--project <NAME>] | --record <RECORD.json> | --project <NAME>) [--store <DIR>] [--strategy auto|before_delegation|task_start|before_failure|last_end] [--replay-bin <BIN>] [--replay-timeout-ms N]
   run --config <FILE> --archive <DIR> [--resume] [--include-internal-errors] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
-  init --config <FILE> --archive <DIR> [--resume] [--workspace-mode persistent|ephemeral|inherit] [--workspace-dir <DIR>] [--inherit-from <DIR>] [--sandbox-mode auto|bwrap|container|unsafe_local] [--quota-registry <FILE>] [--reset-project-validation-quota]
+  init --config <FILE> --archive <DIR> [--resume] [--workspace-mode persistent|ephemeral|inherit] [--workspace-dir <DIR>] [--inherit-from <DIR>] [--sandbox-mode auto|bwrap|container|unsafe_local] [--require-isolation] [--quota-registry <FILE>] [--reset-project-validation-quota]
   register [--archive <DIR>] --name <ID> [--parent <ID> | --parents <ID1,ID2>] [--hypothesis <TEXT>] [--system <TEXT>] [--prompt <TEXT> | --inject <TEXT>] [--patch <FILE>]
   eval-step [--archive <DIR>] --candidate <ID> [--baseline <ID>] [--split search|validation] [--tasks <T1,T2>] [--repeats N] [--no-merge-prior] [--calibration]
   query [--archive <DIR>] [--view overview|candidates|experiments|runs|tasks_matrix|budget] [--candidates <C1,C2>] [--tasks <T1,T2>] [--context-hash <HASH>] [--comparability canonical_full|subset_paired|insufficient_evidence|incomparable] [--status <STATUS>] [--split search|validation]
@@ -53,7 +54,7 @@ const ALLOWED_KEYS_BY_ACTION = {
   init: new Set([
     'action', 'config', 'archive', 'resume',
     'workspaceMode', 'workspaceDir', 'inheritFrom',
-    'sandboxMode', 'quotaRegistryPath', 'resetValidationQuota'
+    'sandboxMode', 'requireIsolation', 'quotaRegistryPath', 'resetValidationQuota'
   ]),
   register: new Set([
     'action', 'archive', 'name', 'parentId', 'parentIds', 'hypothesis', 'workspaceRef',
@@ -159,6 +160,7 @@ export function parseArgs(args) {
       case '--workspace-dir': req.workspaceDir = takeValue(rest, arg); break
       case '--inherit-from': req.inheritFrom = takeValue(rest, arg); break
       case '--sandbox-mode': req.sandboxMode = takeValue(rest, arg); break
+      case '--require-isolation': req.requireIsolation = true; break
       case '--quota-registry': req.quotaRegistryPath = takeValue(rest, arg); break
       case '--reset-project-validation-quota': req.resetValidationQuota = true; break
       case '--socket': req.socket = takeValue(rest, arg); break
@@ -313,6 +315,7 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
       workspaceDir: rawInput.workspaceDir ? resolve(rawInput.workspaceDir) : undefined,
       inheritFrom: rawInput.inheritFrom ? resolve(rawInput.inheritFrom) : undefined,
       sandboxMode: rawInput.sandboxMode,
+      ...(rawInput.requireIsolation !== undefined && { requireIsolation: rawInput.requireIsolation }),
       quotaRegistryPath: rawInput.quotaRegistryPath ? resolve(rawInput.quotaRegistryPath) : undefined,
       resetValidationQuota: Boolean(rawInput.resetValidationQuota)
     })
@@ -421,7 +424,8 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
     const result = verifyHoldout(resolve(rawInput.archive), rawInput.holdout, {
       candidateId: rawInput.candidate,
       outPath: rawInput.out ? resolve(rawInput.out) : undefined,
-      tools: activeTools
+      tools: activeTools,
+      rawToolOpts
     })
     return {
       ...result,
@@ -544,6 +548,7 @@ export async function invokeAsync(rawInput, { tools } = {}) {
       workspaceDir: ctx.workspaceDir,
       ephemeral: ctx.workspaceMode === 'ephemeral',
       sandboxMode: rawInput.sandboxMode ?? ctx.sandboxMode,
+      requireIsolation: Boolean(ctx.requireIsolation),
       maskedFiles: ctx.maskedFiles,
       command: rawInput.command,
       timeoutMs: rawInput.timeoutMs ?? 600000,

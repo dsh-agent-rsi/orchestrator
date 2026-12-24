@@ -35,20 +35,24 @@ import {
   WORKSPACE_MODES,
   assertNonEmptyString,
   computeUsageCostUsd,
+  evaluateBatchModelConsistency,
+  extractObservedModelInfo,
   hashObject,
   isPlainObject,
+  loadHoldoutConfig,
   validateCandidateName,
   validateVariant
 } from './config.mjs'
 import {
   buildEvalFreezeManifest,
+  computeHoldoutHash,
   diffCandidateSnapshots,
   evaluateMutationBudget,
   materializeHarnessSnapshot,
   verifyEvalFreeze,
   verifyHarnessSnapshot
 } from './harness.mjs'
-import { admitCandidate, effectiveVariant, runPreflightStage } from './loop.mjs'
+import { admitCandidate, effectiveVariant, runPreflightStage, verifyHoldout as verifyHoldoutLoop } from './loop.mjs'
 import { createSandboxedReplayInvoke, detectSandboxBackend } from './sandbox.mjs'
 import { runEvalJson } from './tools.mjs'
 
@@ -470,6 +474,112 @@ function recomputeCostTotals(cost, reservedUsd = 0) {
   cost.totals.measuredUsd = (allBucketsComplete && allMeasured) ? Number(floor.toFixed(8)) : null
 }
 
+function settleArmCostAndTokens(ledger, item) {
+  let armCostUsd = null
+  let costComplete = item.subagentComplete
+  if (ledger.config.pricing) {
+    const c = computeUsageCostUsd(item.armUsage, item.armModel, ledger.config.pricing)
+    armCostUsd = item.subagentComplete ? c.usd : null
+    costComplete = item.subagentComplete && c.known && c.complete && c.usd !== null
+  } else {
+    costComplete = false
+  }
+
+  if (item.armTokens > (ledger.budget.settled.maxArmTokens ?? 0)) {
+    ledger.budget.settled.maxArmTokens = item.armTokens
+  }
+  if (armCostUsd !== null && armCostUsd > (ledger.budget.settled.maxArmUsd ?? 0)) {
+    ledger.budget.settled.maxArmUsd = armCostUsd
+  }
+
+  const targetBucket = item.armRole === 'baseline'
+    ? ledger.cost.buckets.baseline
+    : ledger.cost.buckets.subjectCandidate
+  targetBucket.replayArms += 1
+  const usageOk = addUsageInto(targetBucket.usage, item.armUsage)
+  if (!item.subagentComplete || !usageOk) {
+    ledger.budget.tokenAccountingComplete = false
+  }
+  if (!costComplete || !usageOk) {
+    targetBucket.complete = false
+    targetBucket.estimatedUsd = null
+    targetBucket.coverage = 'untracked'
+    ledger.cost.incompleteArms += 1
+  } else {
+    if (targetBucket.complete) {
+      targetBucket.coverage = 'estimated'
+    }
+    if (targetBucket.estimatedUsd !== null && armCostUsd !== null) {
+      targetBucket.estimatedUsd = Number((targetBucket.estimatedUsd + armCostUsd).toFixed(8))
+    }
+  }
+  if (armCostUsd !== null) {
+    targetBucket.observedFloorUsd = Number(((targetBucket.observedFloorUsd ?? 0) + armCostUsd).toFixed(8))
+  }
+  return { armCostUsd, costComplete }
+}
+
+function settleJudgeResourcesAndTokens(ledger, evalCompare) {
+  const jr = evalCompare?.judgeResources
+  if (!jr || !Number.isSafeInteger(jr.judgeCalls) || jr.judgeCalls <= 0) return 0
+  let usdDelta = 0
+  const jb = ledger.cost.buckets.evaluatorJudge
+  jb.judgeCalls += jr.judgeCalls
+  const usageOk = addUsageInto(jb.usage, jr.usage)
+  if (!usageOk) {
+    ledger.budget.tokenAccountingComplete = false
+  }
+  if (typeof jr.measuredUsd === 'number' && Number.isFinite(jr.measuredUsd)) {
+    if (jb.complete) {
+      jb.coverage = jb.coverage === 'estimated' ? 'estimated' : 'measured'
+    }
+    jb.measuredUsd = jb.complete && jb.coverage === 'measured'
+      ? Number(((jb.measuredUsd ?? 0) + jr.measuredUsd).toFixed(8))
+      : null
+    jb.estimatedUsd = jb.complete ? Number(((jb.estimatedUsd ?? 0) + jr.measuredUsd).toFixed(8)) : null
+    jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + jr.measuredUsd).toFixed(8))
+    usdDelta += jr.measuredUsd
+  } else if (Array.isArray(jr.entries)) {
+    if (jb.complete && ledger.config.pricing) {
+      jb.coverage = 'estimated'
+    }
+    jb.measuredUsd = null
+    for (const je of jr.entries) {
+      if (typeof je.costUsd === 'number' && Number.isFinite(je.costUsd)) {
+        if (jb.estimatedUsd !== null) jb.estimatedUsd = Number((jb.estimatedUsd + je.costUsd).toFixed(8))
+        jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + je.costUsd).toFixed(8))
+        usdDelta += je.costUsd
+        continue
+      }
+      if (!ledger.config.pricing) {
+        jb.complete = false
+        jb.coverage = 'untracked'
+        jb.estimatedUsd = null
+        ledger.cost.incompleteArms += 1
+        continue
+      }
+      const c = computeUsageCostUsd(je.usage, je.model, ledger.config.pricing)
+      if (!c.known || !c.complete || c.usd === null) {
+        jb.complete = false
+        jb.coverage = 'untracked'
+        jb.estimatedUsd = null
+        ledger.cost.incompleteArms += 1
+      } else {
+        if (jb.estimatedUsd !== null) jb.estimatedUsd = Number((jb.estimatedUsd + c.usd).toFixed(8))
+        jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + c.usd).toFixed(8))
+        usdDelta += c.usd
+      }
+    }
+  } else {
+    jb.coverage = 'untracked'
+    jb.complete = false
+    jb.measuredUsd = null
+    jb.estimatedUsd = null
+    ledger.cost.incompleteArms += 1
+  }
+  return usdDelta
+}
+
 function computeSearchDatasetVersion(tasks) {
   const rows = tasks
     .map(t => ({
@@ -548,6 +658,8 @@ function sanitizeExperimentForPublic(exp) {
       reason: exp.reason,
       taskCount: exp.taskCount,
       repeats: exp.repeats,
+      modelConsistency: exp.modelConsistency ?? null,
+      budgetExceeded: Boolean(exp.budgetExceeded),
       metrics: exp.sanitizedValidationMetrics ?? null,
       budgetReceipt: exp.budgetReceipt,
       createdAt: exp.createdAt,
@@ -560,29 +672,56 @@ function sanitizeExperimentForPublic(exp) {
 function computeBudgetView(ledger) {
   const reservedReplayCalls = ledger.budget.activeReservations.reduce((s, r) => s + (r.replayCalls ?? 0), 0)
   const reservedArms = ledger.budget.activeReservations.reduce((s, r) => s + (r.arms ?? 0), 0)
+  const reservedTokens = ledger.budget.activeReservations.reduce((s, r) => s + (r.tokens ?? 0), 0)
   const reservedUsd = ledger.budget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
   const caps = ledger.budget.caps
   const settled = ledger.budget.settled
   const spentUsd = ledger.cost.totals.observedFloorUsd ?? 0
+  const overageTokens = caps.maxTotalTokens !== null
+    ? Math.max(0, settled.totalTokens - caps.maxTotalTokens)
+    : 0
+  const overageUsd = caps.maxCostUsd !== null
+    ? Number(Math.max(0, spentUsd - caps.maxCostUsd).toFixed(8))
+    : 0
   return {
     caps,
-    settled,
+    settled: {
+      ...settled,
+      costUsd: Number(spentUsd.toFixed(8))
+    },
     reserved: {
       activeCount: ledger.budget.activeReservations.length,
       replayCalls: reservedReplayCalls,
       arms: reservedArms,
+      tokens: reservedTokens,
       usd: Number(reservedUsd.toFixed(8))
     },
     remaining: {
       candidates: Math.max(0, caps.maxCandidates - settled.candidates),
       replayCalls: Math.max(0, caps.maxReplayCalls - settled.replayCalls - reservedReplayCalls),
       totalTokens: caps.maxTotalTokens !== null
-        ? Math.max(0, caps.maxTotalTokens - settled.totalTokens)
+        ? Math.max(0, caps.maxTotalTokens - settled.totalTokens - reservedTokens)
         : null,
       costUsd: caps.maxCostUsd !== null
         ? Number(Math.max(0, caps.maxCostUsd - spentUsd - reservedUsd).toFixed(8))
         : null,
       validationCalls: ledger.validationQuota ? ledger.validationQuota.remainingCalls : null
+    },
+    overage: {
+      totalTokens: overageTokens,
+      costUsd: overageUsd,
+      exceeded: overageTokens > 0 || overageUsd > 1e-12
+    },
+    guarantee: {
+      candidates: 'hard_pre_exec',
+      replayCalls: 'hard_pre_exec',
+      validationCalls: ledger.validationQuota ? 'hard_pre_exec' : 'unbounded',
+      totalTokens: caps.maxTotalTokens !== null
+        ? (ledger.budget.tokenAccountingComplete === false ? 'best_effort_incomplete_accounting' : 'bounded_per_task_post_arm')
+        : 'unbounded',
+      costUsd: caps.maxCostUsd !== null
+        ? (ledger.cost.accountingComplete ? 'bounded_per_task_post_arm' : 'best_effort_incomplete_accounting')
+        : 'unbounded'
     }
   }
 }
@@ -727,6 +866,7 @@ export function getLedgerSandboxContext(archiveDir) {
     sandboxMode: ledger.sandbox?.requestedMode ?? 'auto',
     sandboxBackend: ledger.sandbox?.backend ?? 'unsafe_local',
     isolationLevel: ledger.sandbox?.isolationLevel ?? 'process_untrusted',
+    requireIsolation: Boolean(ledger.sandbox?.requireIsolation),
     maskedFiles: collectLedgerMaskedFiles(ledger)
   }
 }
@@ -745,6 +885,23 @@ export function initLedger(loadedConfig, opts = {}) {
       }
       if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
       for (const cand of ledger.candidates) verifyHarnessSnapshot(cand)
+      const hasSandboxUpdate =
+        opts.sandboxMode !== undefined ||
+        opts.requireIsolation !== undefined ||
+        config.sandbox?.requireIsolation !== undefined
+      const nextRequestedMode = opts.sandboxMode ?? ledger.sandbox?.requestedMode ?? config.sandbox?.mode ?? 'auto'
+      const nextRequireIsolation = Boolean(
+        opts.requireIsolation ?? config.sandbox?.requireIsolation ?? ledger.sandbox?.requireIsolation ?? false
+      )
+      if (hasSandboxUpdate || nextRequireIsolation) {
+        const detectedSandbox = detectSandboxBackend(nextRequestedMode, { requireIsolation: nextRequireIsolation })
+        ledger.sandbox = {
+          requestedMode: nextRequestedMode,
+          backend: detectedSandbox.backend,
+          isolationLevel: detectedSandbox.isolationLevel,
+          requireIsolation: nextRequireIsolation
+        }
+      }
       const { publicState } = syncLedgerViews(dir, ledger)
       appendArchiveEvent(dir, { event: 'ledger_resumed', campaign: config.campaign, configHash })
       return {
@@ -760,6 +917,10 @@ export function initLedger(loadedConfig, opts = {}) {
     throw new Error(`Archive already exists at ${dir}. Pass --resume or choose a fresh directory.`)
   }
 
+  const requestedSandboxMode = opts.sandboxMode ?? config.sandbox?.mode ?? 'auto'
+  const requireIsolation = Boolean(opts.requireIsolation ?? config.sandbox?.requireIsolation ?? false)
+  const detectedSandbox = detectSandboxBackend(requestedSandboxMode, { requireIsolation })
+
   mkdirSync(join(dir, 'vault', 'experiments'), { recursive: true })
   mkdirSync(join(dir, 'vault', 'runs'), { recursive: true })
   mkdirSync(join(dir, 'public', 'candidates'), { recursive: true })
@@ -769,9 +930,6 @@ export function initLedger(loadedConfig, opts = {}) {
   if (process.platform !== 'win32') {
     try { chmodSync(join(dir, 'vault'), 0o700) } catch { /* ignore */ }
   }
-
-  const requestedSandboxMode = opts.sandboxMode ?? config.sandbox?.mode ?? 'auto'
-  const detectedSandbox = detectSandboxBackend(requestedSandboxMode)
 
   const workspaceMode = opts.workspaceMode ?? config.workspace?.mode ?? 'persistent'
   const workspaceInfo = initResearchWorkspace(dir, {
@@ -893,12 +1051,15 @@ export function initLedger(loadedConfig, opts = {}) {
     sandbox: {
       requestedMode: requestedSandboxMode,
       backend: detectedSandbox.backend,
-      isolationLevel: detectedSandbox.isolationLevel
+      isolationLevel: detectedSandbox.isolationLevel,
+      requireIsolation
     },
     workspace: workspaceInfo,
     datasetVersion,
     searchEvaluatorHash,
     canonicalModelLock,
+    canonicalObservedModel: null,
+    canonicalObservedProvider: null,
     canonicalTaskSetHash: canonicalContext.taskSetHash,
     canonicalSearchContextHash: canonicalContext.baseContextHash,
     evalFreeze,
@@ -910,6 +1071,7 @@ export function initLedger(loadedConfig, opts = {}) {
       nextRunSeq: 1
     },
     budget: {
+      tokenAccountingComplete: true,
       caps: {
         maxCandidates: config.budget.maxCandidates,
         maxReplayCalls: config.budget.maxReplayCalls,
@@ -924,6 +1086,8 @@ export function initLedger(loadedConfig, opts = {}) {
         replayCalls: 0,
         arms: 0,
         totalTokens: 0,
+        maxArmTokens: 0,
+        maxArmUsd: 0,
         consecutiveErrors: 0
       },
       activeReservations: []
@@ -1208,13 +1372,26 @@ function resolveExecVariantFromSnapshot(candidate) {
   return base
 }
 
+function estimateReservationTokens(ledger, worstArms) {
+  if (ledger.budget.caps.maxTotalTokens === null) return 0
+  const settledArms = ledger.budget.settled.arms
+  const settledTokens = ledger.budget.settled.totalTokens ?? 0
+  if (settledArms > 0 && settledTokens > 0) {
+    const avgPerArm = settledTokens / settledArms
+    const peakPerArm = ledger.budget.settled.maxArmTokens ?? 0
+    return Math.ceil(Math.max(avgPerArm * 1.25, peakPerArm) * worstArms)
+  }
+  return Math.max(0, worstArms)
+}
+
 function estimateReservationUsd(ledger, modelId, worstArms) {
   if (ledger.budget.caps.maxCostUsd === null) return 0
   const settledArms = ledger.budget.settled.arms
   const spent = ledger.cost.totals.observedFloorUsd ?? 0
   if (settledArms > 0 && spent > 0) {
     const avgPerArm = spent / settledArms
-    return Number((avgPerArm * 1.25 * worstArms).toFixed(8))
+    const peakPerArm = ledger.budget.settled.maxArmUsd ?? 0
+    return Number((Math.max(avgPerArm * 1.25, peakPerArm) * worstArms).toFixed(8))
   }
   if (ledger.config.pricing) {
     // Minimal initial probe floor (500 input + 250 output tokens per arm) before empirical arm cost is known.
@@ -1228,6 +1405,28 @@ function estimateReservationUsd(ledger, modelId, worstArms) {
     }
   }
   return 0
+}
+
+function computeJudgeDelta(evalCompare, pricing) {
+  const jr = evalCompare?.judgeResources
+  if (!jr || !Number.isSafeInteger(jr.judgeCalls) || jr.judgeCalls <= 0) {
+    return { tokens: 0, usd: 0 }
+  }
+  const tokens = sumTokensFromUsage(jr.usage)
+  let usd = 0
+  if (typeof jr.measuredUsd === 'number' && Number.isFinite(jr.measuredUsd)) {
+    usd += jr.measuredUsd
+  } else if (Array.isArray(jr.entries)) {
+    for (const je of jr.entries) {
+      if (typeof je.costUsd === 'number' && Number.isFinite(je.costUsd)) {
+        usd += je.costUsd
+      } else if (pricing) {
+        const c = computeUsageCostUsd(je.usage, je.model, pricing)
+        if (c.usd !== null) usd += c.usd
+      }
+    }
+  }
+  return { tokens, usd }
 }
 
 function loadMergedAggregateConfig(rawAggregateConfig, { mergeTaskBatches = false } = {}) {
@@ -1274,16 +1473,29 @@ function sumTokensFromUsage(usage) {
   return total
 }
 
-function classifyComparability({ ledger, cand = null, evaluationContext, candMetrics, isCalibration }) {
+function classifyComparability({ ledger, cand = null, evaluationContext, candMetrics, isCalibration, modelCheck = null }) {
   if (isCalibration) {
+    if (modelCheck?.status === 'mismatch') return 'incomparable'
     return (candMetrics?.errorCount ?? 0) > 0 ? 'insufficient_evidence' : 'subset_paired'
   }
+  const obsModelMismatch = ledger.canonicalObservedModel !== null && ledger.canonicalObservedModel !== undefined && (
+    (modelCheck?.observedModels?.candidate ?? []).some(m => m !== ledger.canonicalObservedModel) ||
+    (modelCheck?.observedModels?.baseline ?? []).some(m => m !== ledger.canonicalObservedModel)
+  )
+  const obsProviderMismatch = ledger.canonicalObservedProvider !== null && ledger.canonicalObservedProvider !== undefined && (
+    (modelCheck?.observedProviders?.candidate ?? []).some(p => p !== ledger.canonicalObservedProvider) ||
+    (modelCheck?.observedProviders?.baseline ?? []).some(p => p !== ledger.canonicalObservedProvider)
+  )
   if (
     evaluationContext.datasetVersion !== ledger.datasetVersion ||
     evaluationContext.evaluatorHash !== ledger.searchEvaluatorHash ||
     evaluationContext.executionMode !== 'checkpoint_fork' ||
-    (ledger.canonicalModelLock.model !== null && evaluationContext.modelLock.model !== ledger.canonicalModelLock.model) ||
-    (ledger.canonicalModelLock.provider !== null && evaluationContext.modelLock.provider !== ledger.canonicalModelLock.provider)
+    (evaluationContext.modelLock.model ?? null) !== (ledger.canonicalModelLock.model ?? null) ||
+    (evaluationContext.modelLock.provider ?? null) !== (ledger.canonicalModelLock.provider ?? null) ||
+    modelCheck?.status === 'mismatch' ||
+    modelCheck?.crossArmModelDrift === true ||
+    obsModelMismatch ||
+    obsProviderMismatch
   ) {
     return 'incomparable'
   }
@@ -1393,10 +1605,22 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       selectedTasks = [...ledger.config.tasks]
     }
 
+    if (ledger.sandbox?.requireIsolation && tools?.__isDefaultCliTools && ledger.sandbox.backend !== 'bwrap') {
+      const err = new Error(
+        `Sandbox isolation is required (sandbox.requireIsolation=true), but resolved backend "${ledger.sandbox.backend}" does not provide enforced OS isolation yet for eval-step`
+      )
+      err.code = 'ISOLATION_REQUIRED'
+      throw err
+    }
+    if (useSandbox && tools?.__isDefaultCliTools && ledger.sandbox?.backend === 'container') {
+      throw new Error('Container sandbox execution requires an explicit container image wrapper; use sandbox.mode="bwrap" or "auto"')
+    }
+
     const armsPerTask = isCalibration ? 1 : 2
     const worstReplayCalls = selectedTasks.length
     const worstArms = selectedTasks.length * repeats * armsPerTask
     const activeModel = cand.variant?.model ?? ledger.config.seedVariant?.model ?? null
+    const reserveTokens = estimateReservationTokens(ledger, worstArms)
     const reserveUsd = estimateReservationUsd(ledger, activeModel, worstArms)
 
     const budgetView = computeBudgetView(ledger)
@@ -1407,10 +1631,14 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       err.code = 'BUDGET_INSUFFICIENT'
       throw err
     }
-    if (budgetView.caps.maxTotalTokens !== null && budgetView.remaining.totalTokens <= 0) {
-      const err = new Error(`Token budget exhausted (cap: ${budgetView.caps.maxTotalTokens})`)
-      err.code = 'BUDGET_INSUFFICIENT'
-      throw err
+    if (budgetView.caps.maxTotalTokens !== null) {
+      if (budgetView.remaining.totalTokens <= 0 || reserveTokens > budgetView.remaining.totalTokens) {
+        const err = new Error(
+          `Token budget insufficient: estimated reservation ${reserveTokens} tokens exceeds remaining ${budgetView.remaining.totalTokens} tokens (cap: ${budgetView.caps.maxTotalTokens})`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
     }
     if (budgetView.caps.maxCostUsd !== null) {
       if (budgetView.remaining.costUsd <= 0 || reserveUsd > budgetView.remaining.costUsd + 1e-12) {
@@ -1420,6 +1648,15 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         err.code = 'BUDGET_INSUFFICIENT'
         throw err
       }
+    }
+
+    const budgetBaseline = {
+      settledTokensBefore: ledger.budget.settled.totalTokens ?? 0,
+      otherReservedTokens: budgetView.reserved.tokens ?? 0,
+      settledUsdBefore: ledger.cost.totals.observedFloorUsd ?? 0,
+      otherReservedUsd: budgetView.reserved.usd ?? 0,
+      maxTotalTokens: budgetView.caps.maxTotalTokens,
+      maxCostUsd: budgetView.caps.maxCostUsd
     }
 
     // Consume validation quota BEFORE releasing lock so aborted probes still consume 1 quota call.
@@ -1437,6 +1674,7 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       split,
       replayCalls: worstReplayCalls,
       arms: worstArms,
+      tokens: reserveTokens,
       usd: reserveUsd,
       createdAt: new Date().toISOString()
     })
@@ -1469,7 +1707,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           !e.isCalibration &&
           e.candidateId === candidateId &&
           e.evaluationContext?.baseContextHash === evaluationContext.baseContextHash &&
-          e.status !== 'error'
+          e.status !== 'error' &&
+          e.comparability !== 'incomparable' &&
+          e.modelConsistency !== 'mismatch' &&
+          e.budgetExceeded !== true
         )
         .map(e => e.id)
       : []
@@ -1479,7 +1720,9 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
     return {
       experimentId,
       reservationId,
+      reserveTokens,
       reserveUsd,
+      budgetBaseline,
       worstReplayCalls,
       worstArms,
       isCalibration,
@@ -1487,6 +1730,7 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       cand: structuredClone(cand),
       baselineCand: baselineCand ? structuredClone(baselineCand) : null,
       baselineId,
+      canonicalModelLock: structuredClone(ledger.canonicalModelLock),
       selectedTasks,
       repeats,
       evaluationContext,
@@ -1529,17 +1773,73 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
   let actualReplayCalls = 0
   let actualArms = 0
   let actualTokens = 0
+  let runningObservedUsd = 0
+  let budgetStop = null
   const batchTaskEntries = []
   const pendingRunRecords = []
   let executionError = null
   let settledInLock = false
   const expVaultDir = join(dir, 'vault', 'experiments', prepared.experimentId)
 
+  let batchAggregate = null
+  let precomputedCumulativeAggregate = null
+  let finalPriorExpIds = prepared.priorExpIds
+  let cumulativeAggregate = null
+  const rawAggCfg = split === 'validation'
+    ? prepared.config.validation?.aggregateConfig
+    : prepared.config.aggregateConfig
+
   try {
     try {
       mkdirSync(expVaultDir, { recursive: true })
 
-      for (const task of prepared.selectedTasks) {
+      for (let taskIdx = 0; taskIdx < prepared.selectedTasks.length; taskIdx++) {
+        const task = prepared.selectedTasks[taskIdx]
+        if (taskIdx > 0) {
+          let settledTokensNow = prepared.budgetBaseline.settledTokensBefore
+          let otherReservedTokensNow = prepared.budgetBaseline.otherReservedTokens
+          let settledUsdNow = prepared.budgetBaseline.settledUsdBefore
+          let otherReservedUsdNow = prepared.budgetBaseline.otherReservedUsd
+          try {
+            const { ledger: liveLedger } = loadVaultLedger(dir)
+            const otherActive = (liveLedger.budget?.activeReservations ?? []).filter(r => r.id !== prepared.reservationId)
+            settledTokensNow = liveLedger.budget?.settled?.totalTokens ?? settledTokensNow
+            otherReservedTokensNow = otherActive.reduce((s, r) => s + (r.tokens ?? 0), 0)
+            settledUsdNow = liveLedger.cost?.totals?.observedFloorUsd ?? settledUsdNow
+            otherReservedUsdNow = otherActive.reduce((s, r) => s + (r.usd ?? 0), 0)
+          } catch {
+            // Fall back to Phase 1 snapshot if ledger is temporarily unreadable.
+          }
+          const projectedTokens = settledTokensNow + otherReservedTokensNow + actualTokens
+          const projectedUsd = settledUsdNow + otherReservedUsdNow + runningObservedUsd
+          if (
+            prepared.budgetBaseline.maxTotalTokens !== null &&
+            projectedTokens >= prepared.budgetBaseline.maxTotalTokens
+          ) {
+            budgetStop = {
+              metric: 'totalTokens',
+              cap: prepared.budgetBaseline.maxTotalTokens,
+              observed: projectedTokens,
+              completedTasks: taskIdx,
+              requestedTasks: prepared.selectedTasks.length
+            }
+            break
+          }
+          if (
+            prepared.budgetBaseline.maxCostUsd !== null &&
+            projectedUsd >= prepared.budgetBaseline.maxCostUsd - 1e-12
+          ) {
+            budgetStop = {
+              metric: 'costUsd',
+              cap: prepared.budgetBaseline.maxCostUsd,
+              observed: Number(projectedUsd.toFixed(8)),
+              completedTasks: taskIdx,
+              requestedTasks: prepared.selectedTasks.length
+            }
+            break
+          }
+        }
+
         const taskHash = sha256Hex(`${prepared.experimentId}:${task.id}`).slice(0, 12)
         const worktreeMountDir = join(dir, 'wt', `${prepared.experimentId}-${taskHash}`)
         const worktreesDir = join(worktreeMountDir, 'compare')
@@ -1593,14 +1893,19 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           const isBaselineArm = !prepared.isCalibration && armGroup === 'baseline'
           const armCandidateId = prepared.isCalibration ? 'seed' : (isBaselineArm ? prepared.baselineId : candidateId)
           const armUsage = rArm?.tree?.usage ?? rArm?.usage ?? null
-          actualTokens += sumTokensFromUsage(armUsage)
-          const replayArmModel = typeof rArm?.model?.model === 'string'
-            ? rArm.model.model
-            : (typeof rArm?.model === 'string' ? rArm.model : (eArm?.resultModel ?? null))
-          const armModel = replayArmModel ?? (isBaselineArm
-            ? (prepared.baselineCand?.variant?.model ?? prepared.config.seedVariant?.model ?? null)
-            : (prepared.cand.variant?.model ?? prepared.config.seedVariant?.model ?? null))
+          const armTokens = sumTokensFromUsage(armUsage)
+          actualTokens += armTokens
+          const obs = extractObservedModelInfo(rArm, eArm)
+          const reqSource = isBaselineArm ? prepared.baselineCand?.variant : prepared.cand?.variant
+          const requestedProvider = reqSource?.provider ?? prepared.config.seedVariant?.provider ?? null
+          const requestedModel = reqSource?.model ?? prepared.config.seedVariant?.model ?? null
+          const requestedReasoningEffort = reqSource?.reasoningEffort ?? prepared.config.seedVariant?.reasoningEffort ?? null
+          const armModel = obs.model ?? requestedModel
           const subagentComplete = rArm?.subagents?.accountingComplete !== false
+          if (prepared.config.pricing && subagentComplete) {
+            const c = computeUsageCostUsd(armUsage, armModel, prepared.config.pricing)
+            if (c.usd !== null) runningObservedUsd += c.usd
+          }
           const armNameKey = eArm?.name ?? rArm?.name ?? null
           const eComp = (!prepared.isCalibration && !isBaselineArm)
             ? (evalComparisons.find(c => c?.name === armNameKey) ??
@@ -1644,101 +1949,109 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             armRole: prepared.isCalibration ? 'calibration' : (isBaselineArm ? 'baseline' : 'candidate'),
             armCandidateId,
             armUsage,
+            armTokens,
             armModel,
+            requestedProvider,
+            requestedModel,
+            requestedReasoningEffort,
+            observedProvider: obs.provider,
+            observedModel: obs.model,
+            observedReasoningEffort: obs.reasoningEffort,
             subagentComplete,
             stagedDiag,
             stagedBlobDir
           })
         }
 
+        const judgeDelta = computeJudgeDelta(evalCompare, prepared.config.pricing)
+        actualTokens += judgeDelta.tokens
+        runningObservedUsd += judgeDelta.usd
+
         batchTaskEntries.push({ taskId: task.id, replayCompare, evalCompare })
+      }
+
+      // Run batch & cumulative dsh-eval aggregate OUTSIDE .ledger.lock so subprocesses never block concurrent RPCs.
+      if (batchTaskEntries.length > 0) {
+        const batchAggInput = batchTaskEntries.length === 1
+          ? batchTaskEntries[0].evalCompare
+          : { tasks: batchTaskEntries.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+        batchAggregate = evalInvoker({
+          action: 'aggregate',
+          result: batchAggInput,
+          ...(rawAggCfg && { config: rawAggCfg })
+        })
+        writeJsonAtomic(join(expVaultDir, 'batch-aggregate.json'), batchAggregate)
+
+        if (prepared.priorExpIds.length > 0 && !budgetStop) {
+          const combinedTasks = []
+          for (const priorId of prepared.priorExpIds) {
+            for (const task of prepared.selectedTasks) {
+              const priorEvalPath = join(dir, 'vault', 'experiments', priorId, 'tasks', task.id, 'eval-compare.json')
+              if (existsSync(priorEvalPath)) {
+                combinedTasks.push({ ...readJson(priorEvalPath), taskId: task.id })
+              }
+            }
+          }
+          for (const e of batchTaskEntries) {
+            combinedTasks.push({ ...e.evalCompare, taskId: e.taskId })
+          }
+          const mergedCfg = loadMergedAggregateConfig(rawAggCfg, { mergeTaskBatches: true })
+          precomputedCumulativeAggregate = evalInvoker({
+            action: 'aggregate',
+            result: { tasks: combinedTasks },
+            config: mergedCfg
+          })
+        } else {
+          precomputedCumulativeAggregate = batchAggregate
+        }
+      }
+
+      // Check if any concurrent sibling experiment for the same (candidateId, baseContextHash) landed while we ran.
+      finalPriorExpIds = budgetStop ? [] : prepared.priorExpIds
+      cumulativeAggregate = precomputedCumulativeAggregate
+      if (!budgetStop && batchTaskEntries.length > 0 && split === 'search' && !prepared.isCalibration && mergePriorRuns) {
+        const latestPriorExpIds = withLedgerLock(dir, () => {
+          const { ledger } = loadVaultLedger(dir)
+          return ledger.experiments
+            .filter(e =>
+              e.split === 'search' &&
+              !e.isCalibration &&
+              e.candidateId === candidateId &&
+              e.evaluationContext?.baseContextHash === prepared.evaluationContext.baseContextHash &&
+              e.status !== 'error' &&
+              e.comparability !== 'incomparable' &&
+              e.modelConsistency !== 'mismatch' &&
+              e.budgetExceeded !== true
+            )
+            .map(e => e.id)
+        })
+        if (latestPriorExpIds.join(',') !== prepared.priorExpIds.join(',')) {
+          finalPriorExpIds = latestPriorExpIds
+          const combinedTasks = []
+          for (const priorId of finalPriorExpIds) {
+            for (const task of prepared.selectedTasks) {
+              const priorEvalPath = join(dir, 'vault', 'experiments', priorId, 'tasks', task.id, 'eval-compare.json')
+              if (existsSync(priorEvalPath)) {
+                combinedTasks.push({ ...readJson(priorEvalPath), taskId: task.id })
+              }
+            }
+          }
+          for (const e of batchTaskEntries) {
+            combinedTasks.push({ ...e.evalCompare, taskId: e.taskId })
+          }
+          const mergedCfg = loadMergedAggregateConfig(rawAggCfg, { mergeTaskBatches: true })
+          cumulativeAggregate = evalInvoker({
+            action: 'aggregate',
+            result: { tasks: combinedTasks },
+            config: mergedCfg
+          })
+        }
+        if (finalPriorExpIds.length > 0 && cumulativeAggregate) {
+          writeJsonAtomic(join(expVaultDir, 'cumulative-aggregate.json'), cumulativeAggregate)
+        }
       }
     } catch (err) {
       executionError = err
-    }
-
-    // Run batch & cumulative dsh-eval aggregate OUTSIDE .ledger.lock so subprocesses never block concurrent RPCs.
-    let batchAggregate = null
-    let precomputedCumulativeAggregate = null
-    const rawAggCfg = split === 'validation'
-      ? prepared.config.validation?.aggregateConfig
-      : prepared.config.aggregateConfig
-
-    if (!executionError) {
-      const batchAggInput = batchTaskEntries.length === 1
-        ? batchTaskEntries[0].evalCompare
-        : { tasks: batchTaskEntries.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
-      batchAggregate = evalInvoker({
-        action: 'aggregate',
-        result: batchAggInput,
-        ...(rawAggCfg && { config: rawAggCfg })
-      })
-      writeJsonAtomic(join(expVaultDir, 'batch-aggregate.json'), batchAggregate)
-
-      if (prepared.priorExpIds.length > 0) {
-        const combinedTasks = []
-        for (const priorId of prepared.priorExpIds) {
-          for (const task of prepared.selectedTasks) {
-            const priorEvalPath = join(dir, 'vault', 'experiments', priorId, 'tasks', task.id, 'eval-compare.json')
-            if (existsSync(priorEvalPath)) {
-              combinedTasks.push({ ...readJson(priorEvalPath), taskId: task.id })
-            }
-          }
-        }
-        for (const e of batchTaskEntries) {
-          combinedTasks.push({ ...e.evalCompare, taskId: e.taskId })
-        }
-        const mergedCfg = loadMergedAggregateConfig(rawAggCfg, { mergeTaskBatches: true })
-        precomputedCumulativeAggregate = evalInvoker({
-          action: 'aggregate',
-          result: { tasks: combinedTasks },
-          config: mergedCfg
-        })
-      } else {
-        precomputedCumulativeAggregate = batchAggregate
-      }
-    }
-
-    // Check if any concurrent sibling experiment for the same (candidateId, baseContextHash) landed while we ran.
-    let finalPriorExpIds = prepared.priorExpIds
-    let cumulativeAggregate = precomputedCumulativeAggregate
-    if (!executionError && split === 'search' && !prepared.isCalibration && mergePriorRuns) {
-      const latestPriorExpIds = withLedgerLock(dir, () => {
-        const { ledger } = loadVaultLedger(dir)
-        return ledger.experiments
-          .filter(e =>
-            e.split === 'search' &&
-            !e.isCalibration &&
-            e.candidateId === candidateId &&
-            e.evaluationContext?.baseContextHash === prepared.evaluationContext.baseContextHash &&
-            e.status !== 'error'
-          )
-          .map(e => e.id)
-      })
-      if (latestPriorExpIds.join(',') !== prepared.priorExpIds.join(',')) {
-        finalPriorExpIds = latestPriorExpIds
-        const combinedTasks = []
-        for (const priorId of finalPriorExpIds) {
-          for (const task of prepared.selectedTasks) {
-            const priorEvalPath = join(dir, 'vault', 'experiments', priorId, 'tasks', task.id, 'eval-compare.json')
-            if (existsSync(priorEvalPath)) {
-              combinedTasks.push({ ...readJson(priorEvalPath), taskId: task.id })
-            }
-          }
-        }
-        for (const e of batchTaskEntries) {
-          combinedTasks.push({ ...e.evalCompare, taskId: e.taskId })
-        }
-        const mergedCfg = loadMergedAggregateConfig(rawAggCfg, { mergeTaskBatches: true })
-        cumulativeAggregate = evalInvoker({
-          action: 'aggregate',
-          result: { tasks: combinedTasks },
-          config: mergedCfg
-        })
-      }
-      if (finalPriorExpIds.length > 0 && cumulativeAggregate) {
-        writeJsonAtomic(join(expVaultDir, 'cumulative-aggregate.json'), cumulativeAggregate)
-      }
     }
 
     // Phase 2: Fast in-memory atomic settlement under lock (zero subprocess spawns).
@@ -1761,46 +2074,37 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       ledger.budget.settled.arms += actualArms
       ledger.budget.settled.totalTokens += actualTokens
 
+      const effectiveCanonicalLock = {
+        provider: ledger.canonicalModelLock?.provider ?? ledger.canonicalObservedProvider ?? null,
+        model: ledger.canonicalModelLock?.model ?? ledger.canonicalObservedModel ?? null
+      }
+      const batchModelCheck = evaluateBatchModelConsistency({
+        arms: pendingRunRecords.map(item => ({
+          armRole: item.armRole,
+          taskId: item.task.id,
+          repeat: item.rArm?.repeat ?? 1,
+          requestedProvider: item.requestedProvider,
+          requestedModel: item.requestedModel,
+          requestedReasoningEffort: item.requestedReasoningEffort,
+          observedProvider: item.observedProvider,
+          observedModel: item.observedModel,
+          observedReasoningEffort: item.observedReasoningEffort
+        })),
+        canonicalModelLock: effectiveCanonicalLock,
+        isCalibration: prepared.isCalibration
+      })
+
       let batchObservedUsd = 0
       const createdRunIds = []
 
-      for (const item of pendingRunRecords) {
+      for (let itemIdx = 0; itemIdx < pendingRunRecords.length; itemIdx++) {
+        const item = pendingRunRecords[itemIdx]
         const runSeq = ledger.counters.nextRunSeq++
         const runId = `run-${String(runSeq).padStart(6, '0')}`
         createdRunIds.push(runId)
 
-        let armCostUsd = null
-        let costComplete = item.subagentComplete
-        if (ledger.config.pricing) {
-          const c = computeUsageCostUsd(item.armUsage, item.armModel, ledger.config.pricing)
-          armCostUsd = item.subagentComplete ? c.usd : null
-          costComplete = item.subagentComplete && c.known && c.complete && c.usd !== null
-          if (armCostUsd !== null) batchObservedUsd += armCostUsd
-        } else {
-          costComplete = false
-        }
-
-        const targetBucket = item.armRole === 'baseline'
-          ? ledger.cost.buckets.baseline
-          : ledger.cost.buckets.subjectCandidate
-        targetBucket.replayArms += 1
-        const usageOk = addUsageInto(targetBucket.usage, item.armUsage)
-        if (!costComplete || !usageOk) {
-          targetBucket.complete = false
-          targetBucket.estimatedUsd = null
-          targetBucket.coverage = 'untracked'
-          ledger.cost.incompleteArms += 1
-        } else {
-          if (targetBucket.complete) {
-            targetBucket.coverage = 'estimated'
-          }
-          if (targetBucket.estimatedUsd !== null && armCostUsd !== null) {
-            targetBucket.estimatedUsd = Number((targetBucket.estimatedUsd + armCostUsd).toFixed(8))
-          }
-        }
-        if (armCostUsd !== null) {
-          targetBucket.observedFloorUsd = Number(((targetBucket.observedFloorUsd ?? 0) + armCostUsd).toFixed(8))
-        }
+        const { armCostUsd, costComplete } = settleArmCostAndTokens(ledger, item)
+        if (armCostUsd !== null) batchObservedUsd += armCostUsd
 
         const isTreatmentArm = item.armRole === 'candidate'
         const effectiveStatus = isTreatmentArm
@@ -1826,6 +2130,13 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           status: effectiveStatus,
           score: effectiveScore,
           failedEvaluators,
+          requestedProvider: item.requestedProvider,
+          requestedModel: item.requestedModel,
+          requestedReasoningEffort: item.requestedReasoningEffort,
+          observedProvider: item.observedProvider,
+          observedModel: item.observedModel,
+          observedReasoningEffort: item.observedReasoningEffort,
+          modelConsistency: batchModelCheck.armStatuses[itemIdx] ?? 'unobserved',
           steps: finiteOrNull(item.rArm?.steps),
           treeSteps: finiteOrNull(item.rArm?.tree?.steps ?? item.rArm?.steps),
           outputTokens: finiteOrNull(item.rArm?.usage?.outputTokens),
@@ -1875,60 +2186,21 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
 
       // Settle judge resources across task comparisons in this batch.
       for (const entry of batchTaskEntries) {
-        const jr = entry.evalCompare?.judgeResources
-        if (!jr || !Number.isSafeInteger(jr.judgeCalls) || jr.judgeCalls <= 0) continue
-        const jb = ledger.cost.buckets.evaluatorJudge
-        jb.judgeCalls += jr.judgeCalls
-        addUsageInto(jb.usage, jr.usage)
-        if (typeof jr.measuredUsd === 'number' && Number.isFinite(jr.measuredUsd)) {
-          if (jb.complete) {
-            jb.coverage = jb.coverage === 'estimated' ? 'estimated' : 'measured'
-          }
-          jb.measuredUsd = jb.complete && jb.coverage === 'measured'
-            ? Number(((jb.measuredUsd ?? 0) + jr.measuredUsd).toFixed(8))
-            : null
-          jb.estimatedUsd = jb.complete ? Number(((jb.estimatedUsd ?? 0) + jr.measuredUsd).toFixed(8)) : null
-          jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + jr.measuredUsd).toFixed(8))
-          batchObservedUsd += jr.measuredUsd
-        } else if (Array.isArray(jr.entries)) {
-          if (jb.complete && ledger.config.pricing) {
-            jb.coverage = 'estimated'
-          }
-          jb.measuredUsd = null
-          for (const je of jr.entries) {
-            if (typeof je.costUsd === 'number' && Number.isFinite(je.costUsd)) {
-              if (jb.estimatedUsd !== null) jb.estimatedUsd = Number((jb.estimatedUsd + je.costUsd).toFixed(8))
-              jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + je.costUsd).toFixed(8))
-              batchObservedUsd += je.costUsd
-              continue
-            }
-            if (!ledger.config.pricing) {
-              jb.complete = false
-              jb.coverage = 'untracked'
-              jb.estimatedUsd = null
-              ledger.cost.incompleteArms += 1
-              continue
-            }
-            const c = computeUsageCostUsd(je.usage, je.model, ledger.config.pricing)
-            if (!c.known || !c.complete || c.usd === null) {
-              jb.complete = false
-              jb.coverage = 'untracked'
-              jb.estimatedUsd = null
-              ledger.cost.incompleteArms += 1
-            } else {
-              if (jb.estimatedUsd !== null) jb.estimatedUsd = Number((jb.estimatedUsd + c.usd).toFixed(8))
-              jb.observedFloorUsd = Number(((jb.observedFloorUsd ?? 0) + c.usd).toFixed(8))
-              batchObservedUsd += c.usd
-            }
-          }
-        } else {
-          jb.coverage = 'untracked'
-          jb.complete = false
-          jb.measuredUsd = null
-          jb.estimatedUsd = null
-          ledger.cost.incompleteArms += 1
-        }
+        batchObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
       }
+
+      const remainingReservedUsd = ledger.budget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
+      recomputeCostTotals(ledger.cost, remainingReservedUsd)
+
+      const settledUsdAfter = ledger.cost.totals.observedFloorUsd ?? 0
+      const overageTokens = ledger.budget.caps.maxTotalTokens !== null
+        ? Math.max(0, ledger.budget.settled.totalTokens - ledger.budget.caps.maxTotalTokens)
+        : 0
+      const overageUsd = ledger.budget.caps.maxCostUsd !== null
+        ? Number(Math.max(0, settledUsdAfter - ledger.budget.caps.maxCostUsd).toFixed(8))
+        : 0
+      const budgetExceeded = Boolean(budgetStop) || overageTokens > 0 || overageUsd > 1e-12
+      const modelMismatch = batchModelCheck.status === 'mismatch'
 
       const budgetReceipt = {
         reservationId: prepared.reservationId,
@@ -1936,9 +2208,16 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         settledReplayCalls: actualReplayCalls,
         reservedArms: prepared.worstArms,
         settledArms: actualArms,
+        reservedTokens: prepared.reserveTokens,
         settledTokens: actualTokens,
         reservedUsd: prepared.reserveUsd,
-        observedBatchUsd: Number(batchObservedUsd.toFixed(8))
+        observedBatchUsd: Number(batchObservedUsd.toFixed(8)),
+        requestedTaskCount: prepared.selectedTasks.length,
+        completedTaskCount: batchTaskEntries.length,
+        haltedEarly: Boolean(budgetStop),
+        budgetExceeded,
+        overageTokens,
+        overageUsd
       }
 
       if (executionError) {
@@ -1952,8 +2231,12 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           status: 'error',
           reason: split === 'validation' ? 'Validation infrastructure error.' : executionError.message,
           comparability: 'insufficient_evidence',
+          modelConsistency: batchModelCheck.status,
+          observedModels: batchModelCheck.observedModels,
+          canonicalEligible: false,
+          budgetExceeded,
           evaluationContext: prepared.evaluationContext,
-          taskCount: prepared.selectedTasks.length,
+          taskCount: batchTaskEntries.length,
           repeats: prepared.repeats,
           runIds: split === 'search' ? createdRunIds : [],
           budgetReceipt,
@@ -1979,11 +2262,29 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
 
       const mergedExperimentIds = [...finalPriorExpIds, prepared.experimentId]
       const activeGroupName = prepared.isCalibration ? 'seed' : candidateId
-      const candMetrics = extractCandidateMetrics(cumulativeAggregate, activeGroupName)
-      const baseMetrics = prepared.isCalibration ? null : extractCandidateMetrics(cumulativeAggregate, 'baseline')
-      const aggComp = Array.isArray(cumulativeAggregate.comparisons)
+      const candMetrics = cumulativeAggregate ? extractCandidateMetrics(cumulativeAggregate, activeGroupName) : null
+      const baseMetrics = (prepared.isCalibration || !cumulativeAggregate) ? null : extractCandidateMetrics(cumulativeAggregate, 'baseline')
+      const aggComp = Array.isArray(cumulativeAggregate?.comparisons)
         ? cumulativeAggregate.comparisons.find(c => c.name === activeGroupName) ?? null
         : null
+
+      const describeBudgetReason = () => {
+        const parts = []
+        if (budgetStop) {
+          parts.push(`halted after ${budgetStop.completedTasks}/${budgetStop.requestedTasks} task(s) on ${budgetStop.metric} cap (${budgetStop.observed} >= ${budgetStop.cap})`)
+        }
+        if (overageTokens > 0) {
+          parts.push(`token overage +${overageTokens} (settled ${ledger.budget.settled.totalTokens}/${ledger.budget.caps.maxTotalTokens})`)
+        }
+        if (overageUsd > 1e-12) {
+          parts.push(`USD overage +$${overageUsd.toFixed(6)} (observed $${settledUsdAfter.toFixed(6)}/$${ledger.budget.caps.maxCostUsd.toFixed(6)})`)
+        }
+        return `Budget cap exceeded: ${parts.join('; ')}.`
+      }
+      const describeModelViolation = () => {
+        const tags = batchModelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ')
+        return `Model consistency violation: ${tags || 'mismatch'}.`
+      }
 
       let expStatus = 'completed'
       let expReason = 'Experiment completed.'
@@ -1992,13 +2293,18 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       let calibrationTasks = null
 
       if (prepared.isCalibration) {
-        comparability = classifyComparability({
-          ledger,
-          cand: liveCand,
-          evaluationContext: prepared.evaluationContext,
-          candMetrics,
-          isCalibration: true
-        })
+        comparability = modelMismatch
+          ? 'incomparable'
+          : (budgetExceeded
+            ? 'insufficient_evidence'
+            : classifyComparability({
+              ledger,
+              cand: liveCand,
+              evaluationContext: prepared.evaluationContext,
+              candMetrics,
+              isCalibration: true,
+              modelCheck: batchModelCheck
+            }))
         const perTask = cumulativeAggregate?.groups?.seed?.perTask ?? []
         calibrationTasks = perTask.map(pt => ({
           taskId: pt.taskId,
@@ -2014,22 +2320,15 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           outputTokensMean: finiteOrNull(pt.resources?.['tree.usage.outputTokens']?.mean ?? pt.resources?.['usage.outputTokens']?.mean),
           failedEvaluators: Array.isArray(pt.failedEvaluators) ? pt.failedEvaluators : []
         }))
-        expReason = `A/A noise calibration completed across ${prepared.selectedTasks.length} task(s) x ${prepared.repeats} repeats.`
+        if (modelMismatch || budgetExceeded) {
+          expStatus = 'rejected'
+          expReason = [modelMismatch ? describeModelViolation() : null, budgetExceeded ? describeBudgetReason() : null]
+            .filter(Boolean)
+            .join(' ')
+        } else {
+          expReason = `A/A noise calibration completed across ${batchTaskEntries.length} task(s) x ${prepared.repeats} repeats.`
+        }
       } else if (split === 'validation') {
-        comparability = 'canonical_full'
-        const valAdmission = admitCandidate(
-          candMetrics,
-          baseMetrics,
-          aggComp,
-          ledger.config.validation.admission,
-          { seedMetrics: ledger.config.validation.baselineMode === 'seed' ? baseMetrics : null }
-        )
-        expStatus = valAdmission.status
-        expReason = valAdmission.status === 'admitted'
-          ? 'Validation gate passed.'
-          : (valAdmission.status === 'error'
-            ? 'Validation error: evaluation produced operational error(s).'
-            : `Validation ${valAdmission.status}: aggregate gate did not pass.`)
         sanitizedValidationMetrics = candMetrics
           ? {
             passRate: candMetrics.passRate,
@@ -2041,32 +2340,68 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             strictRegressionRate: candMetrics.strictRegressionRate
           }
           : null
+        const valModelMismatch = modelMismatch || batchModelCheck.crossArmModelDrift === true
+        if (valModelMismatch || budgetExceeded) {
+          comparability = valModelMismatch ? 'incomparable' : 'insufficient_evidence'
+          expStatus = 'rejected'
+          if (valModelMismatch && budgetExceeded) {
+            expReason = 'Validation rejected: budget cap exceeded and runtime model consistency mismatch.'
+          } else if (valModelMismatch) {
+            expReason = 'Validation rejected: runtime model consistency mismatch.'
+          } else {
+            expReason = 'Validation rejected: budget cap exceeded during evaluation.'
+          }
+        } else {
+          comparability = 'canonical_full'
+          const valAdmission = admitCandidate(
+            candMetrics,
+            baseMetrics,
+            aggComp,
+            ledger.config.validation.admission,
+            { seedMetrics: ledger.config.validation.baselineMode === 'seed' ? baseMetrics : null }
+          )
+          expStatus = valAdmission.status
+          expReason = valAdmission.status === 'admitted'
+            ? 'Validation gate passed.'
+            : (valAdmission.status === 'error'
+              ? 'Validation error: evaluation produced operational error(s).'
+              : `Validation ${valAdmission.status}: aggregate gate did not pass.`)
+        }
         liveCand.validation = {
-          status: valAdmission.status,
+          status: expStatus,
           baselineMode: ledger.config.validation.baselineMode,
-          taskCount: prepared.selectedTasks.length,
+          taskCount: batchTaskEntries.length,
           repeats: prepared.repeats,
+          modelConsistency: valModelMismatch ? 'mismatch' : batchModelCheck.status,
+          budgetExceeded,
           metrics: sanitizedValidationMetrics
         }
         liveCand.stage = 'validation'
-        if (valAdmission.status !== 'admitted') {
-          liveCand.status = valAdmission.status
+        if (expStatus !== 'admitted') {
+          liveCand.status = expStatus
           liveCand.canonicalEligible = false
           liveCand.reason = expReason
         }
         writeJsonAtomic(join(dir, 'public', 'candidates', liveCand.id, 'candidate.json'), sanitizeCandidateForPublic(liveCand))
       } else {
         // Search experiment
-        comparability = classifyComparability({
+        const rawComparability = classifyComparability({
           ledger,
           cand: liveCand,
           evaluationContext: prepared.evaluationContext,
           candMetrics,
-          isCalibration: false
+          isCalibration: false,
+          modelCheck: batchModelCheck
         })
+        comparability = modelMismatch
+          ? 'incomparable'
+          : (budgetExceeded ? 'insufficient_evidence' : rawComparability)
+
         const seedCandidate = ledger.candidates.find(c => c.id === 'seed') ?? null
         if (
           comparability === 'canonical_full' &&
+          !budgetExceeded &&
+          !modelMismatch &&
           prepared.baselineId === 'seed' &&
           seedCandidate &&
           seedCandidate.metrics === null &&
@@ -2077,42 +2412,79 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           writeJsonAtomic(join(dir, 'public', 'candidates', 'seed', 'candidate.json'), sanitizeCandidateForPublic(seedCandidate))
         }
 
-        const admission = admitCandidate(
-          candMetrics,
-          baseMetrics,
-          aggComp,
-          ledger.config.admission,
-          { seedMetrics: comparability === 'canonical_full' ? (seedCandidate?.metrics ?? (prepared.baselineId === 'seed' ? baseMetrics : null)) : null }
-        )
-        expStatus = admission.status
-        expReason = admission.reason
+        if (modelMismatch || budgetExceeded) {
+          expStatus = 'rejected'
+          expReason = [modelMismatch ? describeModelViolation() : null, budgetExceeded ? describeBudgetReason() : null]
+            .filter(Boolean)
+            .join(' ')
+        } else {
+          const admission = admitCandidate(
+            candMetrics,
+            baseMetrics,
+            aggComp,
+            ledger.config.admission,
+            { seedMetrics: comparability === 'canonical_full' ? (seedCandidate?.metrics ?? (prepared.baselineId === 'seed' ? baseMetrics : null)) : null }
+          )
+          expStatus = admission.status
+          expReason = admission.reason
+        }
+
+        // Lock first verified canonical observed model/provider when unconfigured in seedVariant.
+        if (
+          comparability === 'canonical_full' &&
+          !budgetExceeded &&
+          !modelMismatch &&
+          batchModelCheck.status === 'matched'
+        ) {
+          const bModels = batchModelCheck.observedModels.baseline ?? []
+          const cModels = batchModelCheck.observedModels.candidate ?? []
+          if ((ledger.canonicalObservedModel ?? null) === null && bModels.length === 1 && cModels.length === 1 && bModels[0] === cModels[0]) {
+            ledger.canonicalObservedModel = bModels[0]
+          }
+          const bProvs = batchModelCheck.observedProviders.baseline ?? []
+          const cProvs = batchModelCheck.observedProviders.candidate ?? []
+          if ((ledger.canonicalObservedProvider ?? null) === null && bProvs.length === 1 && cProvs.length === 1 && bProvs[0] === cProvs[0]) {
+            ledger.canonicalObservedProvider = bProvs[0]
+          }
+        }
 
         liveCand.contextMetrics = liveCand.contextMetrics ?? {}
         liveCand.contextMetrics[prepared.evaluationContext.baseContextHash] = {
           experimentId: prepared.experimentId,
           mergedExperimentIds,
           comparability,
-          taskCount: prepared.evaluationContext.taskCount,
+          modelConsistency: batchModelCheck.status,
+          budgetExceeded,
+          taskCount: batchTaskEntries.length,
           repeatCount: candMetrics?.repeatCount ?? prepared.repeats,
-          status: admission.status,
-          reason: admission.reason,
+          status: expStatus,
+          reason: expReason,
           metrics: candMetrics
         }
 
-        // STRICT COMPARABILITY GUARD: Only canonical_full Search experiments may promote a candidate
+        // STRICT COMPARABILITY & BUDGET GUARD: Only clean canonical_full Search experiments may promote a candidate
         // onto the global leaderboard (bestCandidateId / frontierIds).
-        if (comparability === 'canonical_full') {
+        if (comparability === 'canonical_full' && !budgetExceeded && !modelMismatch) {
           const failedPriorValidation = liveCand.validation && liveCand.validation.status !== 'admitted'
           liveCand.metrics = candMetrics
-          liveCand.aggregateVerdict = aggComp?.verdict ?? cumulativeAggregate.verdict ?? null
+          liveCand.aggregateVerdict = aggComp?.verdict ?? cumulativeAggregate?.verdict ?? null
           if (!failedPriorValidation) {
-            liveCand.status = admission.status
-            liveCand.canonicalEligible = admission.status === 'admitted'
-            liveCand.reason = admission.reason
+            liveCand.status = expStatus
+            liveCand.canonicalEligible = expStatus === 'admitted'
+            liveCand.reason = expReason
           }
         }
         writeJsonAtomic(join(dir, 'public', 'candidates', liveCand.id, 'candidate.json'), sanitizeCandidateForPublic(liveCand))
       }
+
+      const canonicalEligible = (
+        split === 'search' &&
+        !prepared.isCalibration &&
+        comparability === 'canonical_full' &&
+        expStatus === 'admitted' &&
+        !budgetExceeded &&
+        !modelMismatch
+      )
 
       const finishedAt = new Date().toISOString()
       const expRecord = {
@@ -2125,9 +2497,16 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         status: expStatus,
         reason: expReason,
         comparability,
+        modelConsistency: (split === 'validation' && batchModelCheck.crossArmModelDrift === true)
+          ? 'mismatch'
+          : batchModelCheck.status,
+        observedModels: batchModelCheck.observedModels,
+        ...(split !== 'validation' && batchModelCheck.violations.length > 0 && { modelConsistencyViolations: batchModelCheck.violations }),
+        canonicalEligible,
+        budgetExceeded,
         evaluationContext: prepared.evaluationContext,
         mergedExperimentIds,
-        taskCount: prepared.selectedTasks.length,
+        taskCount: batchTaskEntries.length,
         repeats: prepared.repeats,
         metrics: split === 'validation' ? sanitizedValidationMetrics : candMetrics,
         ...(split === 'search' && !prepared.isCalibration && { baselineMetrics: baseMetrics }),
@@ -2143,7 +2522,7 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       const pubExpDir = join(dir, 'public', 'experiments', prepared.experimentId)
       mkdirSync(pubExpDir, { recursive: true })
       writeJsonAtomic(join(pubExpDir, 'experiment.json'), sanitizeExperimentForPublic(expRecord))
-      if (split === 'search') {
+      if (split === 'search' && cumulativeAggregate) {
         writeJsonAtomic(join(pubExpDir, 'eval-aggregate.json'), cumulativeAggregate)
       }
 
@@ -2188,6 +2567,24 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             ledger.budget.settled.arms += actualArms
             ledger.budget.settled.totalTokens += actualTokens
             ledger.budget.settled.consecutiveErrors += 1
+            let fallbackObservedUsd = 0
+            for (const item of pendingRunRecords) {
+              const { armCostUsd } = settleArmCostAndTokens(ledger, item)
+              if (armCostUsd !== null) fallbackObservedUsd += armCostUsd
+            }
+            for (const entry of batchTaskEntries) {
+              fallbackObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
+            }
+            const remUsd = ledger.budget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
+            recomputeCostTotals(ledger.cost, remUsd)
+            const settledUsdAfter = ledger.cost.totals.observedFloorUsd ?? 0
+            const overageTokens = ledger.budget.caps.maxTotalTokens !== null
+              ? Math.max(0, ledger.budget.settled.totalTokens - ledger.budget.caps.maxTotalTokens)
+              : 0
+            const overageUsd = ledger.budget.caps.maxCostUsd !== null
+              ? Number(Math.max(0, settledUsdAfter - ledger.budget.caps.maxCostUsd).toFixed(8))
+              : 0
+            const budgetExceeded = Boolean(budgetStop) || overageTokens > 0 || overageUsd > 1e-12
             const errExp = {
               id: prepared.experimentId,
               split,
@@ -2197,8 +2594,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
               status: 'error',
               reason: split === 'validation' ? 'Validation infrastructure error.' : (err?.message ?? String(err)),
               comparability: 'insufficient_evidence',
+              canonicalEligible: false,
+              budgetExceeded,
               evaluationContext: prepared.evaluationContext,
-              taskCount: prepared.selectedTasks.length,
+              taskCount: batchTaskEntries.length,
               repeats: prepared.repeats,
               runIds: [],
               budgetReceipt: {
@@ -2207,9 +2606,16 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
                 settledReplayCalls: actualReplayCalls,
                 reservedArms: prepared.worstArms,
                 settledArms: actualArms,
+                reservedTokens: prepared.reserveTokens,
                 settledTokens: actualTokens,
                 reservedUsd: prepared.reserveUsd,
-                observedBatchUsd: 0
+                observedBatchUsd: Number(fallbackObservedUsd.toFixed(8)),
+                requestedTaskCount: prepared.selectedTasks.length,
+                completedTaskCount: batchTaskEntries.length,
+                haltedEarly: Boolean(budgetStop),
+                budgetExceeded,
+                overageTokens,
+                overageUsd
               },
               createdAt: startedAt,
               finishedAt: new Date().toISOString()
@@ -2630,3 +3036,324 @@ export function exportCandidate(archiveDir, { candidateId = null, outDir }) {
     holdoutVerified: Boolean(holdoutSummary && holdoutSummary.status === 'admitted')
   }
 }
+
+export function verifyLedgerHoldout(archiveDir, holdoutInput, {
+  candidateId,
+  outPath,
+  tools,
+  useSandbox = true,
+  rawToolOpts = {}
+} = {}) {
+  const dir = resolve(archiveDir)
+  const prepared = withLedgerLock(dir, () => {
+    const { ledger } = loadVaultLedger(dir)
+    if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
+    if (ledger.holdoutFreeze) verifyEvalFreeze(ledger.holdoutFreeze)
+    if (ledger.sandbox?.requireIsolation && tools?.__isDefaultCliTools && ledger.sandbox.backend !== 'bwrap') {
+      const err = new Error(
+        `Sandbox isolation is required (sandbox.requireIsolation=true), but resolved backend "${ledger.sandbox.backend}" does not provide enforced OS isolation yet for verify`
+      )
+      err.code = 'ISOLATION_REQUIRED'
+      throw err
+    }
+    if (useSandbox && tools?.__isDefaultCliTools && ledger.sandbox?.backend === 'container') {
+      throw new Error('Container sandbox execution requires an explicit container image wrapper; use sandbox.mode="bwrap" or "auto"')
+    }
+
+    const targetId = candidateId || ledger.bestCandidateId
+    if (!targetId || targetId === 'seed') {
+      throw new Error('No admitted non-seed candidate available for holdout verification')
+    }
+    const targetCandidate = ledger.candidates.find(c => c.id === targetId)
+    if (!targetCandidate) {
+      throw new Error(`Holdout target candidate not found: "${targetId}"`)
+    }
+    const seedCandidate = ledger.candidates.find(c => c.id === 'seed')
+    if (!seedCandidate) {
+      throw new Error('Archive is missing seed candidate required for Fresh Seed holdout verification')
+    }
+    verifyHarnessSnapshot(seedCandidate)
+    verifyHarnessSnapshot(targetCandidate)
+
+    const holdout = loadHoldoutConfig(holdoutInput, {
+      project: ledger.project,
+      campaignTasks: ledger.reservedTasks ?? []
+    })
+    const freezeEnabled = ledger.config.mutation?.freezeEvalSpecs !== false
+    const holdoutBaseDir = typeof holdoutInput === 'string'
+      ? dirname(resolve(holdoutInput))
+      : (ledger.baseDir ?? process.cwd())
+    const sessionHoldoutFreeze = freezeEnabled
+      ? buildEvalFreezeManifest({ tasks: [], holdout }, { baseDir: holdoutBaseDir, includeHoldout: true })
+      : null
+    if (sessionHoldoutFreeze) verifyEvalFreeze(sessionHoldoutFreeze)
+
+    const maskedSet = new Set(collectLedgerMaskedFiles(ledger))
+    if (typeof holdoutInput === 'string') maskedSet.add(resolve(holdoutInput))
+    for (const entry of sessionHoldoutFreeze?.files ?? []) {
+      if (entry?.path) maskedSet.add(entry.path)
+    }
+    for (const ht of holdout.tasks) {
+      if (ht?.spec) maskedSet.add(ht.spec)
+    }
+
+    const holdoutHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
+    return {
+      targetId,
+      targetCandidate: structuredClone(targetCandidate),
+      seedCandidate: structuredClone(seedCandidate),
+      canonicalModelLock: {
+        provider: ledger.canonicalModelLock?.provider ?? seedCandidate.variant?.provider ?? ledger.canonicalObservedProvider ?? null,
+        model: ledger.canonicalModelLock?.model ?? seedCandidate.variant?.model ?? ledger.canonicalObservedModel ?? null
+      },
+      holdout,
+      holdoutHash,
+      sessionHoldoutFreeze,
+      evalFreeze: ledger.evalFreeze ?? null,
+      holdoutFreeze: ledger.holdoutFreeze ?? null,
+      config: ledger.config,
+      sandbox: ledger.sandbox,
+      workspaceDir: ledger.workspace?.dir ?? null,
+      maskedFiles: [...maskedSet]
+    }
+  })
+
+  const verifyAllFreezesAndSnapshots = () => {
+    if (prepared.evalFreeze) verifyEvalFreeze(prepared.evalFreeze)
+    if (prepared.holdoutFreeze) verifyEvalFreeze(prepared.holdoutFreeze)
+    if (prepared.sessionHoldoutFreeze) verifyEvalFreeze(prepared.sessionHoldoutFreeze)
+    verifyHarnessSnapshot(prepared.seedCandidate)
+    verifyHarnessSnapshot(prepared.targetCandidate)
+  }
+
+  const seedExecVariant = resolveExecVariantFromSnapshot(prepared.seedCandidate)
+  const targetExecVariant = resolveExecVariantFromSnapshot(prepared.targetCandidate)
+
+  const replayInvoker = (useSandbox && prepared.sandbox.backend === 'bwrap' && tools?.__isDefaultCliTools)
+    ? createSandboxedReplayInvoke({
+      archiveDir: dir,
+      researchWorkspaceDir: prepared.workspaceDir,
+      getMaskedFiles: () => prepared.maskedFiles,
+      getHarnessDirs: () => [
+        prepared.seedCandidate?.harness?.dir ?? null,
+        prepared.targetCandidate?.harness?.dir ?? null
+      ].filter(Boolean),
+      sandboxBackend: prepared.sandbox.backend,
+      baseToolOpts: rawToolOpts
+    })
+    : tools.runReplayJson
+
+  const evalInvoker = (useSandbox && tools?.__isDefaultCliTools)
+    ? req => runEvalJson(req, {
+      ...rawToolOpts,
+      env: {
+        ...(rawToolOpts.env ?? {}),
+        DSH_EVAL_COMMAND_SANDBOX: prepared.sandbox.backend === 'bwrap' ? 'bwrap' : 'clean_env'
+      }
+    })
+    : tools.runEvalJson
+
+  const vaultHoldoutDir = join(dir, 'vault', 'holdout', prepared.targetId)
+  mkdirSync(vaultHoldoutDir, { recursive: true })
+  const activeProject = prepared.holdout.project !== undefined ? prepared.holdout.project : prepared.config.project
+
+  let actualReplayCalls = 0
+  let actualArms = 0
+  let actualTokens = 0
+  const pendingArms = []
+  const evalResults = []
+
+  for (const task of prepared.holdout.tasks) {
+    verifyAllFreezesAndSnapshots()
+    const taskHash = sha256Hex(`holdout:${prepared.targetId}:${task.id}:${Date.now()}`).slice(0, 12)
+    const worktreeMountDir = join(dir, 'wt', `holdout-${taskHash}`)
+    const worktreesDir = join(worktreeMountDir, 'compare')
+    rmSync(worktreesDir, { recursive: true, force: true })
+    mkdirSync(worktreeMountDir, { recursive: true })
+    const vaultTaskDir = join(vaultHoldoutDir, 'tasks', task.id)
+    mkdirSync(vaultTaskDir, { recursive: true })
+
+    const replayReq = {
+      action: 'compare',
+      id: task.sessionId,
+      ...(activeProject !== undefined && { project: activeProject }),
+      ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
+      ...(task.store && { store: task.store }),
+      out: worktreesDir,
+      ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
+      ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
+      ...(task.account !== undefined && { account: task.account }),
+      repeats: prepared.holdout.repeats,
+      variants: [
+        { name: 'baseline', ...seedExecVariant },
+        { name: prepared.targetId, ...targetExecVariant }
+      ]
+    }
+
+    actualReplayCalls += 1
+    let replayCompare
+    try {
+      replayCompare = replayInvoker(replayReq)
+    } catch (err) {
+      verifyAllFreezesAndSnapshots()
+      throw err
+    }
+    writeJsonAtomic(join(vaultTaskDir, 'replay-compare.json'), replayCompare)
+
+    verifyAllFreezesAndSnapshots()
+    const evalCompare = evalInvoker({
+      action: 'compare',
+      result: replayCompare,
+      spec: task.spec
+    })
+    writeJsonAtomic(join(vaultTaskDir, 'eval-compare.json'), evalCompare)
+
+    const replayArms = Array.isArray(replayCompare.arms) ? replayCompare.arms : []
+    const evalArms = Array.isArray(evalCompare.arms) ? evalCompare.arms : []
+    actualArms += replayArms.length
+
+    for (let idx = 0; idx < replayArms.length; idx++) {
+      const rArm = replayArms[idx]
+      const armIdKey = rArm?.resultId ?? rArm?.id ?? null
+      const eArm = (armIdKey ? evalArms.find(a => a.resultId === armIdKey) : null) ?? evalArms[idx] ?? null
+      const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
+      const armUsage = rArm?.tree?.usage ?? rArm?.usage ?? null
+      const armTokens = sumTokensFromUsage(armUsage)
+      actualTokens += armTokens
+      const obs = extractObservedModelInfo(rArm, eArm)
+      const reqSource = isBaselineArm ? prepared.seedCandidate.variant : prepared.targetCandidate.variant
+      pendingArms.push({
+        armRole: isBaselineArm ? 'baseline' : 'candidate',
+        taskId: task.id,
+        repeat: rArm?.repeat ?? 1,
+        armUsage,
+        armTokens,
+        armModel: obs.model ?? reqSource?.model ?? null,
+        requestedProvider: reqSource?.provider ?? null,
+        requestedModel: reqSource?.model ?? null,
+        requestedReasoningEffort: reqSource?.reasoningEffort ?? null,
+        observedProvider: obs.provider,
+        observedModel: obs.model,
+        observedReasoningEffort: obs.reasoningEffort,
+        subagentComplete: rArm?.subagents?.accountingComplete !== false
+      })
+    }
+
+    const judgeDelta = computeJudgeDelta(evalCompare, prepared.config.pricing)
+    actualTokens += judgeDelta.tokens
+    evalResults.push({ taskId: task.id, replayCompare, evalCompare })
+  }
+
+  verifyAllFreezesAndSnapshots()
+  const aggInput = evalResults.length === 1
+    ? evalResults[0].evalCompare
+    : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+  const aggregateResult = evalInvoker({
+    action: 'aggregate',
+    result: aggInput,
+    ...(prepared.holdout.aggregateConfig && { config: prepared.holdout.aggregateConfig })
+  })
+  writeJsonAtomic(join(vaultHoldoutDir, 'eval-aggregate.json'), aggregateResult)
+
+  const modelCheck = evaluateBatchModelConsistency({
+    arms: pendingArms,
+    canonicalModelLock: prepared.canonicalModelLock,
+    isCalibration: false
+  })
+  const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
+
+  const candMetrics = extractCandidateMetrics(aggregateResult, prepared.targetId)
+  const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
+  const aggComp = Array.isArray(aggregateResult.comparisons)
+    ? aggregateResult.comparisons.find(c => c.name === prepared.targetId) ?? null
+    : null
+  const admission = admitCandidate(
+    candMetrics,
+    freshSeedMetrics,
+    aggComp,
+    prepared.holdout.admission,
+    { seedMetrics: freshSeedMetrics }
+  )
+
+  const finalStatus = modelMismatch ? 'rejected' : admission.status
+  const finalReason = modelMismatch
+    ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
+    : admission.reason
+
+  return withLedgerLock(dir, () => {
+    const { ledger } = loadVaultLedger(dir)
+    verifyAllFreezesAndSnapshots()
+
+    ledger.budget.settled.replayCalls += actualReplayCalls
+    ledger.budget.settled.arms += actualArms
+    ledger.budget.settled.totalTokens += actualTokens
+
+    let batchObservedUsd = 0
+    for (const item of pendingArms) {
+      const { armCostUsd } = settleArmCostAndTokens(ledger, item)
+      if (armCostUsd !== null) batchObservedUsd += armCostUsd
+    }
+
+    for (const entry of evalResults) {
+      batchObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
+    }
+
+    const hostHoldoutDir = join(dir, 'holdout', prepared.targetId)
+    mkdirSync(hostHoldoutDir, { recursive: true })
+    const reportPath = join(hostHoldoutDir, 'verification.json')
+    const result = {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      candidateId: prepared.targetId,
+      baselineId: 'seed (fresh)',
+      holdoutHash: prepared.holdoutHash,
+      status: finalStatus,
+      reason: finalReason,
+      taskCount: prepared.holdout.tasks.length,
+      repeats: prepared.holdout.repeats,
+      metrics: candMetrics,
+      baselineMetrics: freshSeedMetrics,
+      aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
+      modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
+      observedModels: modelCheck.observedModels,
+      ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
+      sandboxBackend: ledger.sandbox?.backend ?? 'unsafe_local',
+      isolationLevel: ledger.sandbox?.isolationLevel ?? 'process_untrusted',
+      budgetReceipt: {
+        settledReplayCalls: actualReplayCalls,
+        settledArms: actualArms,
+        settledTokens: actualTokens,
+        observedBatchUsd: Number(batchObservedUsd.toFixed(8))
+      },
+      verifiedAt: new Date().toISOString(),
+      reportPath
+    }
+
+    writeJsonAtomic(join(vaultHoldoutDir, 'verification.json'), result)
+    writeJsonAtomic(reportPath, result)
+    if (outPath) writeJsonAtomic(outPath, result)
+
+    ledger.holdout = result
+    syncLedgerViews(dir, ledger)
+    appendArchiveEvent(dir, {
+      event: 'holdout_verified',
+      candidateId: prepared.targetId,
+      baselineId: 'seed (fresh)',
+      holdoutHash: prepared.holdoutHash,
+      status: result.status,
+      taskCount: result.taskCount,
+      repeats: result.repeats,
+      reason: result.reason
+    })
+    return result
+  })
+}
+
+export function verifyHoldout(archiveDir, holdoutInput, opts = {}) {
+  const dir = resolve(archiveDir)
+  if (existsSync(join(dir, 'vault', 'ledger.json'))) {
+    return verifyLedgerHoldout(dir, holdoutInput, opts)
+  }
+  return verifyHoldoutLoop(dir, holdoutInput, opts)
+}
+

@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import {
   appendArchiveEvent,
   canaryTaskDir,
@@ -22,7 +22,13 @@ import {
   writeJsonAtomic,
   writeTextAtomic
 } from './archive.mjs'
-import { loadHoldoutConfig, maxReplayCallsPerCandidate, validateCandidateName } from './config.mjs'
+import {
+  evaluateBatchModelConsistency,
+  extractObservedModelInfo,
+  loadHoldoutConfig,
+  maxReplayCallsPerCandidate,
+  validateCandidateName
+} from './config.mjs'
 import {
   buildEvalFreezeManifest,
   computeHoldoutHash,
@@ -1119,6 +1125,13 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
   mkdirSync(holdoutDir, { recursive: true })
 
   const pseudoConfig = { project: holdout.project }
+  const effectiveHoldoutFreeze = (sessionHoldoutFreeze === null && state.evalFreeze)
+    ? buildEvalFreezeManifest(
+      { tasks: [], holdout },
+      { baseDir: typeof holdoutInput === 'string' ? dirname(resolve(holdoutInput)) : process.cwd(), includeHoldout: true }
+    )
+    : sessionHoldoutFreeze
+
   const evalResults = []
   for (const task of holdout.tasks) {
     const entry = runTaskEvaluation({
@@ -1137,7 +1150,7 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
       outTaskDir: holdoutTaskDir(dir, targetId, task.id),
       worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),
       tools,
-      extraFreeze: sessionHoldoutFreeze
+      extraFreeze: effectiveHoldoutFreeze
     })
     evalResults.push(entry)
   }
@@ -1150,9 +1163,42 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     result: aggInput,
     ...(holdout.aggregateConfig && { config: holdout.aggregateConfig })
   }
-  checkEvalFreeze(dir, state, state.round, targetId, sessionHoldoutFreeze)
+  checkEvalFreeze(dir, state, state.round, targetId, effectiveHoldoutFreeze)
   const aggregateResult = tools.runEvalJson(aggReq)
   writeJsonAtomic(join(holdoutDir, 'eval-aggregate.json'), aggregateResult)
+
+  const consistencyArms = []
+  for (const entry of evalResults) {
+    const rArms = Array.isArray(entry.replayCompare?.arms) ? entry.replayCompare.arms : []
+    const eArms = Array.isArray(entry.evalCompare?.arms) ? entry.evalCompare.arms : []
+    for (let i = 0; i < rArms.length; i++) {
+      const rArm = rArms[i]
+      const armIdKey = rArm?.resultId ?? rArm?.id ?? null
+      const eArm = (armIdKey ? eArms.find(a => a.resultId === armIdKey) : null) ?? eArms[i] ?? null
+      const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
+      const reqVar = isBaselineArm ? seedExecVariant : targetExecVariant
+      const obs = extractObservedModelInfo(rArm, eArm)
+      consistencyArms.push({
+        armRole: isBaselineArm ? 'baseline' : 'candidate',
+        taskId: entry.taskId,
+        repeat: rArm?.repeat ?? 1,
+        requestedProvider: reqVar?.provider ?? null,
+        requestedModel: reqVar?.model ?? null,
+        requestedReasoningEffort: reqVar?.reasoningEffort ?? null,
+        observedProvider: obs.provider,
+        observedModel: obs.model,
+        observedReasoningEffort: obs.reasoningEffort
+      })
+    }
+  }
+  const modelCheck = evaluateBatchModelConsistency({
+    arms: consistencyArms,
+    canonicalModelLock: {
+      provider: seedCandidate.variant?.provider ?? null,
+      model: seedCandidate.variant?.model ?? null
+    },
+    isCalibration: false
+  })
 
   const candMetrics = extractCandidateMetrics(aggregateResult, targetId)
   const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
@@ -1161,6 +1207,11 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     : null
   // Always evaluate against the Fresh Seed baseline paired on the exact same holdout run.
   const admission = admitCandidate(candMetrics, freshSeedMetrics, aggComp, holdout.admission, { seedMetrics: freshSeedMetrics })
+  const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
+  const finalStatus = modelMismatch ? 'rejected' : admission.status
+  const finalReason = modelMismatch
+    ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
+    : admission.reason
 
   const result = {
     schemaVersion: 1,
@@ -1168,13 +1219,16 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     candidateId: targetId,
     baselineId: 'seed (fresh)',
     holdoutHash,
-    status: admission.status,
-    reason: admission.reason,
+    status: finalStatus,
+    reason: finalReason,
     taskCount: holdout.tasks.length,
     repeats: holdout.repeats,
     metrics: candMetrics,
     baselineMetrics: freshSeedMetrics,
     aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
+    modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
+    observedModels: modelCheck.observedModels,
+    ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
     verifiedAt: new Date().toISOString(),
     reportPath: join(holdoutDir, 'verification.json')
   }
@@ -1185,18 +1239,6 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
 
   state.holdout = result
   saveArchiveState(dir, state)
-  const vaultLedgerPath = join(dir, 'vault', 'ledger.json')
-  if (existsSync(vaultLedgerPath)) {
-    try {
-      const ledger = JSON.parse(readFileSync(vaultLedgerPath, 'utf8'))
-      ledger.holdout = result
-      ledger.updatedAt = new Date().toISOString()
-      writeJsonAtomic(vaultLedgerPath, ledger)
-      writeJsonAtomic(join(dir, 'vault', 'holdout', targetId, 'verification.json'), result)
-    } catch {
-      // ignore if vault ledger is inaccessible
-    }
-  }
   writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(state))
   appendArchiveEvent(dir, {
     event: 'holdout_verified',

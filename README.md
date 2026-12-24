@@ -83,7 +83,7 @@ dsh-orchestrator discover --record recorded.json --strategy auto
 dsh-orchestrator discover --project bench-a --strategy auto
 dsh-orchestrator run --config campaign.yaml --archive ./archive
 dsh-orchestrator run --config campaign.yaml --archive ./archive --resume
-dsh-orchestrator verify --config holdout.yaml --archive ./archive
+dsh-orchestrator verify --holdout holdout.yaml --archive ./archive
 dsh-orchestrator status --archive ./archive
 dsh-orchestrator report --archive ./archive
 ```

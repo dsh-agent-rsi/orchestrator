@@ -38,6 +38,13 @@ export const EXECUTION_MODES = Object.freeze(['checkpoint_fork', 'fresh_episode'
 export const COMPARABILITY_LEVELS = Object.freeze(['canonical_full', 'subset_paired', 'insufficient_evidence', 'incomparable'])
 export const QUERY_VIEWS = Object.freeze(['overview', 'candidates', 'experiments', 'runs', 'tasks_matrix', 'budget'])
 export const COST_COVERAGES = Object.freeze(['measured', 'estimated', 'untracked', 'none'])
+export const MODEL_CONSISTENCY_STATUSES = Object.freeze(['matched', 'mismatch', 'unobserved'])
+export const BUDGET_GUARANTEE_LEVELS = Object.freeze([
+  'hard_pre_exec',
+  'bounded_per_task_post_arm',
+  'best_effort_incomplete_accounting',
+  'unbounded'
+])
 export const USAGE_TOKEN_FIELDS = Object.freeze([
   'inputTokens',
   'cacheReadTokens',
@@ -141,7 +148,7 @@ const BUDGET_KEYS = new Set([
   'untrackedSources'
 ])
 const WORKSPACE_KEYS = new Set(['mode', 'dir', 'inheritFrom'])
-const SANDBOX_KEYS = new Set(['mode', 'quotaRegistryPath', 'containerImage'])
+const SANDBOX_KEYS = new Set(['mode', 'requireIsolation', 'quotaRegistryPath', 'containerImage'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
 
 export function isPlainObject(value) {
@@ -372,6 +379,9 @@ function validateSandboxConfig(rawSandbox, { baseDir }) {
   const mode = rawSandbox.mode !== undefined
     ? assertEnum(rawSandbox.mode, SANDBOX_MODES, 'sandbox.mode')
     : 'auto'
+  if (rawSandbox.requireIsolation !== undefined && typeof rawSandbox.requireIsolation !== 'boolean') {
+    throw new Error('Invalid sandbox.requireIsolation: expected boolean')
+  }
   const quotaRegistryPath = rawSandbox.quotaRegistryPath !== undefined
     ? resolveMaybeRelative(rawSandbox.quotaRegistryPath, baseDir)
     : undefined
@@ -380,6 +390,7 @@ function validateSandboxConfig(rawSandbox, { baseDir }) {
     : undefined
   return {
     mode,
+    ...(rawSandbox.requireIsolation !== undefined && { requireIsolation: rawSandbox.requireIsolation }),
     ...(quotaRegistryPath !== undefined && { quotaRegistryPath }),
     ...(containerImage !== undefined && { containerImage })
   }
@@ -971,3 +982,250 @@ export function loadCampaignConfig(input, opts = {}) {
   const { raw, configPath, baseDir } = parseConfigInput(input)
   return validateCampaignConfig(raw, { ...opts, configPath, baseDir })
 }
+
+function normalizeModelToken(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed ? trimmed : null
+}
+
+export function extractObservedModelInfo(replayArm, evalArm = null) {
+  const provider = isPlainObject(replayArm?.model) ? normalizeModelToken(replayArm.model.provider) : null
+  const model = (isPlainObject(replayArm?.model) ? normalizeModelToken(replayArm.model.model) : null)
+    ?? normalizeModelToken(replayArm?.model)
+    ?? normalizeModelToken(evalArm?.resultModel)
+  const reasoningEffort = isPlainObject(replayArm?.model) ? normalizeModelToken(replayArm.model.reasoningEffort) : null
+  return { provider, model, reasoningEffort }
+}
+
+export function evaluateArmModelConsistency({
+  requestedProvider = null,
+  requestedModel = null,
+  requestedReasoningEffort = null,
+  observedProvider = null,
+  observedModel = null,
+  observedReasoningEffort = null
+} = {}) {
+  const reqProv = normalizeModelToken(requestedProvider)
+  const reqModel = normalizeModelToken(requestedModel)
+  const reqEff = normalizeModelToken(requestedReasoningEffort)
+  const obsProv = normalizeModelToken(observedProvider)
+  const obsModel = normalizeModelToken(observedModel)
+  const obsEff = normalizeModelToken(observedReasoningEffort)
+
+  if (!obsProv && !obsModel && !obsEff) {
+    return { status: 'unobserved', violations: [] }
+  }
+
+  const violations = []
+  if (reqModel !== null && obsModel !== null && reqModel !== obsModel) {
+    violations.push({ field: 'model', requested: reqModel, observed: obsModel })
+  }
+  if (reqProv !== null && obsProv !== null && reqProv !== obsProv) {
+    violations.push({ field: 'provider', requested: reqProv, observed: obsProv })
+  }
+  if (reqEff !== null && obsEff !== null && reqEff !== obsEff) {
+    violations.push({ field: 'reasoningEffort', requested: reqEff, observed: obsEff })
+  }
+
+  if (violations.length > 0) {
+    return { status: 'mismatch', violations }
+  }
+  if (reqModel !== null && obsModel === null) {
+    return { status: 'unobserved', violations: [] }
+  }
+  return { status: 'matched', violations: [] }
+}
+
+export function evaluateBatchModelConsistency({ arms = [], canonicalModelLock = null, isCalibration = false } = {}) {
+  const canonModel = normalizeModelToken(canonicalModelLock?.model)
+  const canonProv = normalizeModelToken(canonicalModelLock?.provider)
+  const armStatuses = new Array(arms.length)
+  const violations = []
+  let anyObserved = false
+  let crossArmModelDrift = false
+
+  const observedModelsByRole = isCalibration
+    ? { calibration: new Set() }
+    : { baseline: new Set(), candidate: new Set() }
+  const observedProvidersByRole = isCalibration
+    ? { calibration: new Set() }
+    : { baseline: new Set(), candidate: new Set() }
+
+  const normArms = arms.map((arm, idx) => {
+    const reqProv = normalizeModelToken(arm?.requestedProvider)
+    const reqModel = normalizeModelToken(arm?.requestedModel)
+    const reqEff = normalizeModelToken(arm?.requestedReasoningEffort)
+    const obsProv = normalizeModelToken(arm?.observedProvider)
+    const obsModel = normalizeModelToken(arm?.observedModel)
+    const obsEff = normalizeModelToken(arm?.observedReasoningEffort)
+    if (obsProv || obsModel || obsEff) anyObserved = true
+
+    const roleKey = isCalibration ? 'calibration' : (arm?.armRole === 'baseline' ? 'baseline' : 'candidate')
+    if (obsModel) observedModelsByRole[roleKey].add(obsModel)
+    if (obsProv) observedProvidersByRole[roleKey].add(obsProv)
+
+    const res = evaluateArmModelConsistency({
+      requestedProvider: reqProv,
+      requestedModel: reqModel,
+      requestedReasoningEffort: reqEff,
+      observedProvider: obsProv,
+      observedModel: obsModel,
+      observedReasoningEffort: obsEff
+    })
+    armStatuses[idx] = res.status
+    for (const v of res.violations) {
+      violations.push({
+        type: 'arm_mismatch',
+        armRole: arm?.armRole ?? roleKey,
+        taskId: arm?.taskId ?? null,
+        repeat: arm?.repeat ?? 1,
+        ...v
+      })
+    }
+
+    if (canonModel !== null && (reqModel === null || reqModel === canonModel) && obsModel !== null && obsModel !== canonModel) {
+      armStatuses[idx] = 'mismatch'
+      violations.push({
+        type: 'canonical_lock_mismatch',
+        armRole: arm?.armRole ?? roleKey,
+        taskId: arm?.taskId ?? null,
+        repeat: arm?.repeat ?? 1,
+        field: 'model',
+        requested: canonModel,
+        observed: obsModel
+      })
+    }
+    if (canonProv !== null && (reqProv === null || reqProv === canonProv) && obsProv !== null && obsProv !== canonProv) {
+      armStatuses[idx] = 'mismatch'
+      violations.push({
+        type: 'canonical_lock_mismatch',
+        armRole: arm?.armRole ?? roleKey,
+        taskId: arm?.taskId ?? null,
+        repeat: arm?.repeat ?? 1,
+        field: 'provider',
+        requested: canonProv,
+        observed: obsProv
+      })
+    }
+
+    return {
+      idx,
+      armRole: arm?.armRole ?? roleKey,
+      taskId: arm?.taskId ?? null,
+      repeat: arm?.repeat ?? 1,
+      reqProv,
+      reqModel,
+      obsProv,
+      obsModel
+    }
+  })
+
+  for (const [roleKey, set] of Object.entries(observedModelsByRole)) {
+    if (set.size > 1) {
+      violations.push({
+        type: 'intra_group_drift',
+        armRole: roleKey,
+        field: 'model',
+        observed: [...set].sort()
+      })
+      for (const a of normArms) {
+        if ((isCalibration ? 'calibration' : (a.armRole === 'baseline' ? 'baseline' : 'candidate')) === roleKey && a.obsModel) {
+          armStatuses[a.idx] = 'mismatch'
+        }
+      }
+    }
+  }
+  for (const [roleKey, set] of Object.entries(observedProvidersByRole)) {
+    if (set.size > 1) {
+      violations.push({
+        type: 'intra_group_drift',
+        armRole: roleKey,
+        field: 'provider',
+        observed: [...set].sort()
+      })
+      for (const a of normArms) {
+        if ((isCalibration ? 'calibration' : (a.armRole === 'baseline' ? 'baseline' : 'candidate')) === roleKey && a.obsProv) {
+          armStatuses[a.idx] = 'mismatch'
+        }
+      }
+    }
+  }
+
+  if (!isCalibration) {
+    const baseByPair = new Map()
+    const baseByTask = new Map()
+    for (const a of normArms) {
+      if (a.armRole !== 'baseline') continue
+      baseByPair.set(`${a.taskId ?? ''}::${a.repeat}`, a)
+      if (!baseByTask.has(a.taskId ?? '')) baseByTask.set(a.taskId ?? '', a)
+    }
+    let checkedPairDrift = false
+    for (const a of normArms) {
+      if (a.armRole === 'baseline') continue
+      const b = baseByPair.get(`${a.taskId ?? ''}::${a.repeat}`) ?? baseByTask.get(a.taskId ?? '') ?? null
+      if (!b) continue
+      if (b.obsModel && a.obsModel && b.obsModel !== a.obsModel) {
+        crossArmModelDrift = true
+        if (a.reqModel === b.reqModel) {
+          checkedPairDrift = true
+          armStatuses[a.idx] = 'mismatch'
+          violations.push({
+            type: 'undeclared_cross_arm_drift',
+            taskId: a.taskId,
+            repeat: a.repeat,
+            field: 'model',
+            baselineObserved: b.obsModel,
+            candidateObserved: a.obsModel,
+            baselineRequested: b.reqModel,
+            candidateRequested: a.reqModel
+          })
+        }
+      }
+      if (b.obsProv && a.obsProv && b.obsProv !== a.obsProv) {
+        crossArmModelDrift = true
+        if (a.reqProv === b.reqProv) {
+          checkedPairDrift = true
+          armStatuses[a.idx] = 'mismatch'
+          violations.push({
+            type: 'undeclared_cross_arm_drift',
+            taskId: a.taskId,
+            repeat: a.repeat,
+            field: 'provider',
+            baselineObserved: b.obsProv,
+            candidateObserved: a.obsProv,
+            baselineRequested: b.reqProv,
+            candidateRequested: a.reqProv
+          })
+        }
+      }
+    }
+    const baseModels = [...observedModelsByRole.baseline].sort()
+    const candModels = [...observedModelsByRole.candidate].sort()
+    if (!checkedPairDrift && baseModels.length === 1 && candModels.length === 1 && baseModels[0] !== candModels[0]) {
+      crossArmModelDrift = true
+    }
+    const baseProvs = [...observedProvidersByRole.baseline].sort()
+    const candProvs = [...observedProvidersByRole.candidate].sort()
+    if (!checkedPairDrift && baseProvs.length === 1 && candProvs.length === 1 && baseProvs[0] !== candProvs[0]) {
+      crossArmModelDrift = true
+    }
+  }
+
+  const observedModels = Object.fromEntries(
+    Object.entries(observedModelsByRole).map(([k, s]) => [k, [...s].sort()])
+  )
+  const observedProviders = Object.fromEntries(
+    Object.entries(observedProvidersByRole).map(([k, s]) => [k, [...s].sort()])
+  )
+
+  return {
+    status: violations.length > 0 ? 'mismatch' : (anyObserved ? 'matched' : 'unobserved'),
+    crossArmModelDrift,
+    observedModels,
+    observedProviders,
+    violations,
+    armStatuses
+  }
+}
+

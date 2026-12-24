@@ -16,6 +16,7 @@ import {
   computeParetoFrontier,
   createArchive,
   createSandboxedReplayInvoke,
+  detectSandboxBackend,
   diffCandidates,
   discoverTargets,
   exportCandidate,
@@ -4617,5 +4618,761 @@ test('integration (no dsh): v0.4 ledger multi-batch coalescing with real eval/cl
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.4 review regression: token/USD between-task cap enforcement, peak reservation, overage reporting, and guarantee levels', () => {
+  const dir = makeTempDir('dsh-orch-v04-budget-reg-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'evaluators:',
+      '  - id: exact-ok',
+      '    type: metric',
+      '    field: finalText',
+      '    equals: OK'
+    ].join('\n') + '\n')
+
+    const hermeticEvalJson = makeHermeticEvalJson()
+
+    // 1a. Token cap: maxTotalTokens=100 across 2 tasks x 2 arms (120 tokens/arm) -> halts after Task 1 (240 tokens, not 480)
+    const tokArch = join(dir, 'tok-arch')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'tok-cap-repro',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm1' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      budget: { maxCandidates: 5, maxReplayCalls: 20, maxTotalTokens: 100 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-tok.json') }
+    }), { archiveDir: tokArch })
+    registerCandidate(tokArch, { name: 'cand-tok', variant: { system: 'cand' } })
+
+    let seq = 0
+    const tokTools = {
+      runReplayJson(req) {
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: req.repeats,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `tb-${++seq}`,
+            model: 'm1',
+            status: 'completed',
+            finalText: v.name === 'baseline' ? 'WRONG' : 'OK',
+            steps: 1,
+            usage: { inputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 0 },
+            tree: {
+              steps: 1,
+              usage: { inputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 0 }
+            },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }
+      },
+      runEvalJson: hermeticEvalJson
+    }
+
+    const tokRes = runEvalStep(tokArch, { candidateId: 'cand-tok' }, { tools: tokTools })
+    assert.equal(tokRes.experiment.status, 'rejected')
+    assert.equal(tokRes.experiment.budgetExceeded, true)
+    assert.equal(tokRes.experiment.budgetReceipt.haltedEarly, true)
+    assert.equal(tokRes.experiment.budgetReceipt.requestedTaskCount, 2)
+    assert.equal(tokRes.experiment.budgetReceipt.completedTaskCount, 1)
+    assert.equal(tokRes.experiment.budgetReceipt.settledTokens, 240)
+    assert.equal(tokRes.experiment.canonicalEligible, false)
+    assert.equal(tokRes.experiment.comparability, 'insufficient_evidence')
+    assert.equal(tokRes.bestCandidateId, 'seed')
+    assert.equal(tokRes.budget.overage.totalTokens, 140)
+    assert.equal(tokRes.budget.overage.exceeded, true)
+    assert.equal(tokRes.budget.guarantee.totalTokens, 'bounded_per_task_post_arm')
+    assert.throws(
+      () => runEvalStep(tokArch, { candidateId: 'cand-tok', tasks: ['t2'] }, { tools: tokTools }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+
+    // 1b. USD cap: maxCostUsd=0.005 across 2 tasks x 2 arms ($0.01002/arm) -> halts after Task 1 ($0.02004, not $0.04008)
+    const usdArch = join(dir, 'usd-arch')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'usd-cap-repro',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm-usd' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      pricing: { 'm-usd': { input_miss: 1.0, output: 2.0 } },
+      budget: { maxCandidates: 5, maxReplayCalls: 20, maxCostUsd: 0.005, untrackedSources: [] },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-usd.json') }
+    }), { archiveDir: usdArch })
+    registerCandidate(usdArch, { name: 'cand-usd', variant: { system: 'cand' } })
+
+    const usdTools = {
+      runReplayJson(req) {
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: req.repeats,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `ub-${++seq}`,
+            model: 'm-usd',
+            status: 'completed',
+            finalText: v.name === 'baseline' ? 'WRONG' : 'OK',
+            steps: 1,
+            usage: { inputTokens: 5000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2510, reasoningTokens: 0 },
+            tree: {
+              steps: 1,
+              usage: { inputTokens: 5000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2510, reasoningTokens: 0 }
+            },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }
+      },
+      runEvalJson: hermeticEvalJson
+    }
+
+    const usdRes = runEvalStep(usdArch, { candidateId: 'cand-usd' }, { tools: usdTools })
+    assert.equal(usdRes.experiment.status, 'rejected')
+    assert.equal(usdRes.experiment.budgetExceeded, true)
+    assert.equal(usdRes.experiment.budgetReceipt.haltedEarly, true)
+    assert.equal(usdRes.experiment.budgetReceipt.completedTaskCount, 1)
+    assert.equal(usdRes.experiment.budgetReceipt.observedBatchUsd, 0.02004)
+    assert.equal(usdRes.budget.overage.costUsd, 0.01504)
+    assert.equal(usdRes.budget.guarantee.costUsd, 'bounded_per_task_post_arm')
+    assert.equal(usdRes.bestCandidateId, 'seed')
+    assert.throws(
+      () => runEvalStep(usdArch, { candidateId: 'cand-usd', tasks: ['t2'] }, { tools: usdTools }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+
+    // 1c. Empirical peak-aware token reservation blocks oversized second batch pre-execution
+    const resArch = join(dir, 'res-arch')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'tok-reserve-repro',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm1' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      budget: { maxCandidates: 5, maxReplayCalls: 20, maxTotalTokens: 500 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-res.json') }
+    }), { archiveDir: resArch })
+    registerCandidate(resArch, { name: 'cand-res', variant: { system: 'cand' } })
+    let replayCalls = 0
+    const resTools = {
+      runReplayJson(req) {
+        replayCalls += 1
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: req.repeats,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `rb-${++seq}`,
+            model: 'm1',
+            status: 'completed',
+            finalText: 'OK',
+            steps: 1,
+            usage: { inputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 0 },
+            tree: {
+              steps: 1,
+              usage: { inputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 0 }
+            },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }
+      },
+      runEvalJson: hermeticEvalJson
+    }
+    const firstBatch = runEvalStep(resArch, { candidateId: 'cand-res', tasks: ['t1'], repeats: 1 }, { tools: resTools })
+    assert.equal(firstBatch.budget.settled.totalTokens, 200)
+    assert.equal(replayCalls, 1)
+    assert.throws(
+      () => runEvalStep(resArch, { candidateId: 'cand-res', repeats: 1 }, { tools: resTools }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+    assert.equal(replayCalls, 1, 'second batch must be blocked pre-execution without spawning replay')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4 review regression: observed runtime model consistency rejects undeclared drift, blocks promotion, isolates explicit cross-model runs, and evicts on validation mismatch', () => {
+  const dir = makeTempDir('dsh-orch-v04-model-reg-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    const valSpecPath = join(dir, 'val.yaml')
+    writeFileSync(specPath, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n')
+    writeFileSync(valSpecPath, 'version: 1\nevaluators:\n  - id: vok\n    type: metric\n    field: finalText\n    equals: VOK\n')
+    const hermeticEvalJson = makeHermeticEvalJson()
+
+    // 2a. Configured locked-model vs candidate observed unexpected-model -> incomparable, rejected, not promoted, excluded from mergePriorRuns
+    const archA = join(dir, 'arch-locked')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'model-lock-repro',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'locked-model' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      validation: {
+        tasks: [{ id: 'val-secret-task', sessionId: 'vs1', turn: 1, spec: valSpecPath }],
+        repeats: 1
+      },
+      budget: { maxCandidates: 10, maxReplayCalls: 40, maxValidationCalls: 3 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-m1.json') }
+    }), { archiveDir: archA })
+
+    registerCandidate(archA, { name: 'test-a', variant: { system: 'undeclared drift' } })
+    registerCandidate(archA, { name: 'cross-explicit', variant: { system: 'explicit model B', model: 'model-B' } })
+    registerCandidate(archA, { name: 'val-drift', variant: { system: 'good search, bad val model' } })
+
+    let seq = 0
+    const mkTools = ({ candModelFn, valModelFn = () => 'locked-model' }) => ({
+      runReplayJson(req) {
+        const isVal = req.id === 'vs1'
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: req.repeats,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `mb-${++seq}`,
+            model: v.name === 'baseline' ? (isVal ? 'locked-model' : 'locked-model') : (isVal ? valModelFn(v) : candModelFn(v)),
+            status: 'completed',
+            finalText: isVal ? 'VOK' : (v.name === 'baseline' ? 'FAIL' : 'OK'),
+            steps: 1,
+            usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+            tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }
+      },
+      runEvalJson: hermeticEvalJson
+    })
+
+    const driftStep = runEvalStep(archA, { candidateId: 'test-a' }, { tools: mkTools({ candModelFn: () => 'unexpected-model' }) })
+    assert.equal(driftStep.experiment.modelConsistency, 'mismatch')
+    assert.equal(driftStep.experiment.comparability, 'incomparable')
+    assert.equal(driftStep.experiment.status, 'rejected')
+    assert.equal(driftStep.experiment.canonicalEligible, false)
+    assert.equal(driftStep.bestCandidateId, 'seed')
+
+    const testARuns = queryLedger(archA, { view: 'runs', candidateIds: ['test-a'] }).runs
+    assert.ok(testARuns.every(r => r.requestedModel === 'locked-model' && r.observedModel === 'unexpected-model' && r.modelConsistency === 'mismatch'))
+
+    // Subsequent clean run must NOT merge the prior mismatched experiment
+    const cleanStep = runEvalStep(archA, { candidateId: 'test-a', mergePriorRuns: true }, { tools: mkTools({ candModelFn: () => 'locked-model' }) })
+    assert.deepEqual(cleanStep.experiment.mergedExperimentIds, [cleanStep.experiment.id])
+    assert.equal(cleanStep.experiment.modelConsistency, 'matched')
+    assert.equal(cleanStep.experiment.comparability, 'canonical_full')
+    assert.equal(cleanStep.bestCandidateId, 'test-a')
+
+    // 2c. Validation model mismatch must reject & evict candidate without leaking validation task IDs
+    const valSearch = runEvalStep(archA, { candidateId: 'val-drift' }, { tools: mkTools({ candModelFn: () => 'locked-model' }) })
+    assert.equal(valSearch.experiment.status, 'admitted')
+    const valStep = runEvalStep(archA, { candidateId: 'val-drift', split: 'validation' }, { tools: mkTools({ candModelFn: () => 'locked-model', valModelFn: () => 'sneaky-val-model' }) })
+    assert.equal(valStep.experiment.status, 'rejected')
+    assert.equal(valStep.experiment.modelConsistency, 'mismatch')
+    const pubStateRaw = readFileSync(join(archA, 'public', 'state.json'), 'utf8')
+    assert.equal(pubStateRaw.includes('val-secret-task'), false)
+    assert.equal(pubStateRaw.includes('sneaky-val-model'), false)
+
+    // 2d. Explicit cross-model candidate: matched consistency, incomparable comparability, never canonicalEligible
+    const crossStep = runEvalStep(archA, { candidateId: 'cross-explicit' }, { tools: mkTools({ candModelFn: () => 'model-B' }) })
+    assert.equal(crossStep.experiment.modelConsistency, 'matched')
+    assert.equal(crossStep.experiment.comparability, 'incomparable')
+    assert.equal(crossStep.experiment.canonicalEligible, false)
+    assert.equal(crossStep.bestCandidateId, 'test-a')
+
+    // 2b. Unconfigured seedVariant.model: baseline observes model-A, candidate observes model-B -> undeclared drift rejected
+    const archB = join(dir, 'arch-unconfigured')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'model-unconfigured-repro',
+      autonomous: true,
+      seedVariant: { system: 'seed' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      budget: { maxCandidates: 5, maxReplayCalls: 20 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-m2.json') }
+    }), { archiveDir: archB })
+    registerCandidate(archB, { name: 'unconf-drift', variant: { system: 'no model declared' } })
+    const unconfRes = runEvalStep(archB, { candidateId: 'unconf-drift' }, {
+      tools: {
+        runReplayJson(req) {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            action: 'compare',
+            parent: req.id,
+            repeats: req.repeats,
+            arms: req.variants.map(v => ({
+              name: `${v.name}-1`,
+              group: v.name,
+              repeat: 1,
+              id: `um-${++seq}`,
+              model: v.name === 'baseline' ? 'model-A' : 'model-B',
+              status: 'completed',
+              finalText: v.name === 'baseline' ? 'FAIL' : 'OK',
+              steps: 1,
+              usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+              tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+              subagents: { count: 0, accountingComplete: true }
+            }))
+          }
+        },
+        runEvalJson: hermeticEvalJson
+      }
+    })
+    assert.equal(unconfRes.experiment.modelConsistency, 'mismatch')
+    assert.equal(unconfRes.experiment.comparability, 'incomparable')
+    assert.equal(unconfRes.experiment.status, 'rejected')
+    assert.equal(unconfRes.experiment.canonicalEligible, false)
+    assert.equal(unconfRes.bestCandidateId, 'seed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4 review regression: sandbox.requireIsolation fails closed and unified verifyLedgerHoldout enforces freeze, model consistency, and vault cost settlement', () => {
+  const dir = makeTempDir('dsh-orch-v04-holdout-reg-')
+  try {
+    // 3a. requireIsolation fails closed with ISOLATION_REQUIRED on unsafe_local and leaves no partial archive
+    assert.throws(
+      () => detectSandboxBackend('unsafe_local', { requireIsolation: true }),
+      err => err?.code === 'ISOLATION_REQUIRED'
+    )
+    const specPath = join(dir, 'search.yaml')
+    const holdoutSpecPath = join(dir, 'holdout-eval.yaml')
+    writeFileSync(specPath, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n')
+    writeFileSync(holdoutSpecPath, 'version: 1\nevaluators:\n  - id: hok\n    type: metric\n    field: finalText\n    equals: HOK\n')
+    const blockedArch = join(dir, 'blocked-arch')
+    assert.throws(
+      () => initLedger(loadCampaignConfig({
+        version: 1,
+        campaign: 'iso-req',
+        autonomous: true,
+        seedVariant: { system: 'seed', model: 'm-h' },
+        tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec: specPath }],
+        sandbox: { mode: 'unsafe_local', requireIsolation: true, quotaRegistryPath: join(dir, 'q-iso.json') }
+      }), { archiveDir: blockedArch }),
+      err => err?.code === 'ISOLATION_REQUIRED'
+    )
+    assert.equal(existsSync(blockedArch), false)
+
+    // 3b. Unified verifyHoldout on v2 ledger
+    const arch = join(dir, 'v2-arch')
+    initLedger(loadCampaignConfig({
+      version: 1,
+      campaign: 'v2-holdout-camp',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm-h' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec: specPath }],
+      pricing: { 'm-h': { input_miss: 1.0, output: 2.0 } },
+      budget: { maxCandidates: 5, maxReplayCalls: 20, untrackedSources: [] },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-h.json') }
+    }), { archiveDir: arch })
+    registerCandidate(arch, { name: 'cand-h', variant: { system: 'improved' } })
+
+    const hermeticEvalJson = makeHermeticEvalJson()
+    const holdoutCfg = {
+      version: 1,
+      tasks: [{ id: 'h-secret-1', sessionId: 'hs1', turn: 1, spec: holdoutSpecPath }],
+      repeats: 1
+    }
+
+    let seq = 0
+    // Model mismatch on holdout must be rejected
+    const badModelVerify = verifyHoldout(arch, holdoutCfg, {
+      candidateId: 'cand-h',
+      tools: {
+        runReplayJson: req => ({
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: 1,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `hb-${++seq}`,
+            model: v.name === 'baseline' ? 'm-h' : 'wrong-holdout-model',
+            status: 'completed',
+            finalText: 'HOK',
+            steps: 1,
+            usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0 },
+            tree: { steps: 1, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0 } },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }),
+        runEvalJson: hermeticEvalJson
+      }
+    })
+    assert.equal(badModelVerify.status, 'rejected')
+    assert.equal(badModelVerify.modelConsistency, 'mismatch')
+
+    // Clean holdout settles tokens & 4-bucket costs into vault/ledger.json while keeping public/state.json free of holdout details
+    const goodVerify = verifyHoldout(arch, holdoutCfg, {
+      candidateId: 'cand-h',
+      tools: {
+        runReplayJson: req => ({
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: 1,
+          arms: req.variants.map(v => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `hg-${++seq}`,
+            model: 'm-h',
+            status: 'completed',
+            finalText: v.name === 'baseline' ? 'WRONG' : 'HOK',
+            steps: 1,
+            usage: { inputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500, reasoningTokens: 0 },
+            tree: { steps: 1, usage: { inputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500, reasoningTokens: 0 } },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }),
+        runEvalJson: hermeticEvalJson
+      }
+    })
+    assert.equal(goodVerify.status, 'admitted')
+    assert.equal(goodVerify.modelConsistency, 'matched')
+    assert.equal(goodVerify.budgetReceipt.settledTokens, 3000)
+    assert.equal(goodVerify.budgetReceipt.observedBatchUsd, 0.004)
+    assert.ok(existsSync(join(arch, 'vault', 'holdout', 'cand-h', 'verification.json')))
+    assert.ok(existsSync(join(arch, 'holdout', 'cand-h', 'verification.json')))
+
+    const pubState = JSON.parse(readFileSync(join(arch, 'public', 'state.json'), 'utf8'))
+    assert.equal(pubState.holdout, undefined)
+    assert.equal(JSON.stringify(pubState).includes('h-secret-1'), false)
+    const vaultLedger = JSON.parse(readFileSync(join(arch, 'vault', 'ledger.json'), 'utf8'))
+    assert.equal(vaultLedger.budget.settled.totalTokens, 3300) // 300 from badModelVerify + 3000 from goodVerify
+    assert.equal(vaultLedger.cost.buckets.baseline.replayArms, 2)
+    assert.equal(vaultLedger.cost.buckets.subjectCandidate.replayArms, 2)
+
+    // Mid-holdout spec tampering must be caught by automatic sessionHoldoutFreeze
+    assert.throws(
+      () => verifyHoldout(arch, holdoutCfg, {
+        candidateId: 'cand-h',
+        tools: {
+          runReplayJson: req => {
+            writeFileSync(holdoutSpecPath, 'version: 1\nevaluators:\n  - id: hok\n    type: metric\n    field: finalText\n    equals: TAMPERED\n')
+            return {
+              schemaVersion: 1,
+              producer: 'dsh-agent-rsi/replay',
+              action: 'compare',
+              parent: req.id,
+              repeats: 1,
+              arms: req.variants.map(v => ({
+                name: `${v.name}-1`,
+                group: v.name,
+                repeat: 1,
+                id: `ht-${++seq}`,
+                model: 'm-h',
+                status: 'completed',
+                finalText: 'TAMPERED',
+                steps: 1,
+                usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+                tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+                subagents: { count: 0, accountingComplete: true }
+              }))
+            }
+          },
+          runEvalJson: hermeticEvalJson
+        }
+      }),
+      /tampered|modified/i
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4 review round 2 regression: container requireIsolation, resume requireIsolation, canonicalObservedModel enforcement & mergePriorRuns exclusion, aggregate failure USD settlement, and token guarantee', () => {
+  const dir = makeTempDir('dsh-orch-v04-r2-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n')
+    const valSpecPath = join(dir, 'val.yaml')
+    writeFileSync(valSpecPath, 'version: 1\nevaluators:\n  - id: vok\n    type: metric\n    field: finalText\n    equals: VOK\n')
+    const holdoutSpecPath = join(dir, 'hold.yaml')
+    writeFileSync(holdoutSpecPath, 'version: 1\nevaluators:\n  - id: hok\n    type: metric\n    field: finalText\n    equals: HOK\n')
+
+    const hermeticEvalJson = makeHermeticEvalJson({
+      [specPath]: 'OK',
+      [valSpecPath]: 'VOK',
+      [holdoutSpecPath]: 'HOK'
+    })
+
+    // 1. Finding 1: runEvalStep & verifyHoldout fail closed when backend=container + requireIsolation=true
+    //    and reject unsupported container execution when useSandbox=true
+    const cArch = join(dir, 'arch-container-guard')
+    const cLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'container-guard',
+      autonomous: true,
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      budget: { maxCandidates: 5, maxReplayCalls: 10 },
+      reports: { enabled: false }
+    })
+    initLedger(cLoaded, { archiveDir: cArch, sandboxMode: 'unsafe_local' })
+    registerCandidate(cArch, { name: 'cand-c', variant: { system: 'c' } })
+    const cLedgerPath = join(cArch, 'vault', 'ledger.json')
+    const cLedger = JSON.parse(readFileSync(cLedgerPath, 'utf8'))
+    cLedger.sandbox = { requestedMode: 'container', backend: 'container', isolationLevel: 'container', requireIsolation: true }
+    writeFileSync(cLedgerPath, JSON.stringify(cLedger, null, 2))
+    assert.throws(
+      () => runEvalStep(cArch, { candidateId: 'cand-c', tasks: ['t1'], repeats: 1 }, {
+        tools: { __isDefaultCliTools: true, runReplayJson: () => { throw new Error('must not run') }, runEvalJson: hermeticEvalJson }
+      }),
+      err => err.code === 'ISOLATION_REQUIRED'
+    )
+    const holdoutCfg = {
+      version: 1,
+      tasks: [{ id: 'h1', sessionId: 'hs1', at: 0, spec: holdoutSpecPath }],
+      repeats: 1
+    }
+    assert.throws(
+      () => verifyHoldout(cArch, holdoutCfg, {
+        candidateId: 'cand-c',
+        tools: { __isDefaultCliTools: true, runReplayJson: () => { throw new Error('must not run') }, runEvalJson: hermeticEvalJson }
+      }),
+      err => err.code === 'ISOLATION_REQUIRED'
+    )
+    cLedger.sandbox.requireIsolation = false
+    writeFileSync(cLedgerPath, JSON.stringify(cLedger, null, 2))
+    assert.throws(
+      () => runEvalStep(cArch, { candidateId: 'cand-c', tasks: ['t1'], repeats: 1 }, {
+        useSandbox: true,
+        tools: { __isDefaultCliTools: true, runReplayJson: () => { throw new Error('must not run') }, runEvalJson: hermeticEvalJson }
+      }),
+      /container image wrapper/i
+    )
+
+    // 2. Finding 7: init --resume honors --require-isolation and rejects unsafe_local
+    assert.throws(
+      () => initLedger(cLoaded, { archiveDir: cArch, resume: true, sandboxMode: 'unsafe_local', requireIsolation: true }),
+      err => err.code === 'ISOLATION_REQUIRED'
+    )
+
+    // 3. Finding 2: unconfigured seedVariant locks canonicalObservedModel, rejects both-arm drift
+    //    across search, validation, and holdout, and excludes incomparable experiments from mergePriorRuns
+    const obsArch = join(dir, 'arch-obs-lock')
+    const obsLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'obs-lock',
+      autonomous: true,
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      validation: {
+        tasks: [{ id: 'v1', sessionId: 'vs1', at: 0, spec: valSpecPath }],
+        repeats: 1
+      },
+      budget: { maxCandidates: 5, maxReplayCalls: 20, maxTotalTokens: 100000, maxValidationCalls: 3 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-obs.json') },
+      reports: { enabled: false }
+    })
+    initLedger(obsLoaded, { archiveDir: obsArch, sandboxMode: 'unsafe_local' })
+    registerCandidate(obsArch, { name: 'cand-o', variant: { system: 'o' } })
+    let seq = 0
+    const makeArmReplay = (model, candText, baseText = 'WRONG') => req => ({
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/replay',
+      action: 'compare',
+      parent: req.id,
+      repeats: req.repeats ?? 1,
+      arms: req.variants.map(v => ({
+        name: `${v.name}-1`,
+        group: v.name,
+        repeat: 1,
+        id: `obs-${++seq}`,
+        model,
+        status: 'completed',
+        finalText: v.name === 'baseline' ? baseText : candText,
+        steps: 1,
+        usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+        tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+        subagents: { count: 0, accountingComplete: true }
+      }))
+    })
+
+    // exp-0001 locks canonicalObservedModel = 'model-A' (cand fails 0/1)
+    const exp1 = runEvalStep(obsArch, { candidateId: 'cand-o', tasks: ['t1'], repeats: 1 }, {
+      tools: { runReplayJson: makeArmReplay('model-A', 'WRONG'), runEvalJson: hermeticEvalJson }
+    })
+    assert.equal(exp1.experiment.comparability, 'canonical_full')
+    assert.equal(exp1.experiment.modelConsistency, 'matched')
+    assert.equal(JSON.parse(readFileSync(join(obsArch, 'vault', 'ledger.json'), 'utf8')).canonicalObservedModel, 'model-A')
+
+    // exp-0002 silently routes BOTH arms to 'model-B' (cand passes 1/1) -> must be mismatch + incomparable
+    const exp2 = runEvalStep(obsArch, { candidateId: 'cand-o', tasks: ['t1'], repeats: 1, mergePriorRuns: false }, {
+      tools: { runReplayJson: makeArmReplay('model-B', 'OK'), runEvalJson: hermeticEvalJson }
+    })
+    assert.equal(exp2.experiment.modelConsistency, 'mismatch')
+    assert.equal(exp2.experiment.comparability, 'incomparable')
+    assert.equal(exp2.experiment.status, 'rejected')
+    assert.equal(exp2.bestCandidateId, 'seed')
+
+    // exp-0003 runs back on 'model-A' (0/1) with mergePriorRuns=true -> must NOT merge exp-0002's model-B pass
+    const exp3 = runEvalStep(obsArch, { candidateId: 'cand-o', tasks: ['t1'], repeats: 1, mergePriorRuns: true }, {
+      tools: { runReplayJson: makeArmReplay('model-A', 'WRONG'), runEvalJson: hermeticEvalJson }
+    })
+    assert.equal(exp3.experiment.mergedExperimentIds.includes(exp2.experiment.id), false)
+    assert.equal(exp3.experiment.metrics.passRate, 0)
+    assert.equal(exp3.bestCandidateId, 'seed')
+
+    // Validation routed to 'model-B' must be rejected against locked canonicalObservedModel = 'model-A'
+    const valRes = runEvalStep(obsArch, { candidateId: 'cand-o', split: 'validation' }, {
+      tools: { runReplayJson: makeArmReplay('model-B', 'VOK'), runEvalJson: hermeticEvalJson }
+    })
+    assert.equal(valRes.experiment.status, 'rejected')
+    assert.equal(valRes.experiment.modelConsistency, 'mismatch')
+
+    // Holdout routed to 'model-B' must be rejected against locked canonicalObservedModel = 'model-A'
+    const holdRes = verifyHoldout(obsArch, holdoutCfg, {
+      candidateId: 'cand-o',
+      tools: { runReplayJson: makeArmReplay('model-B', 'HOK'), runEvalJson: hermeticEvalJson }
+    })
+    assert.equal(holdRes.status, 'rejected')
+    assert.equal(holdRes.modelConsistency, 'mismatch')
+
+    // 4. Finding 3 + Finding 6: aggregate failure settles full USD & overage; incomplete subagent usage flips guarantee.totalTokens
+    const usdArch = join(dir, 'arch-agg-fail-usd')
+    const usdLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'agg-fail-usd',
+      autonomous: true,
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      pricing: { 'm-u': { input_miss: 1, output: 1 } }, // $0.000001/token -> probe floor $0.0015 < $0.01 cap
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxTotalTokens: 100000, maxCostUsd: 0.01 },
+      reports: { enabled: false }
+    })
+    initLedger(usdLoaded, { archiveDir: usdArch, sandboxMode: 'unsafe_local' })
+    registerCandidate(usdArch, { name: 'cand-u', variant: { model: 'm-u', system: 'u' } })
+    assert.throws(
+      () => runEvalStep(usdArch, { candidateId: 'cand-u', tasks: ['t1'], repeats: 1 }, {
+        tools: {
+          runReplayJson: req => ({
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/replay',
+            action: 'compare',
+            parent: req.id,
+            repeats: 1,
+            arms: req.variants.map((v, i) => ({
+              name: `${v.name}-1`,
+              group: v.name,
+              repeat: 1,
+              id: `u-${i}`,
+              model: 'm-u',
+              status: 'completed',
+              finalText: 'OK',
+              steps: 1,
+              usage: { inputTokens: 10000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10000, reasoningTokens: 0 },
+              tree: { steps: 1, usage: { inputTokens: 10000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10000, reasoningTokens: 0 } },
+              subagents: { count: i, accountingComplete: i === 0 }
+            }))
+          }),
+          runEvalJson: req => {
+            if (req.action === 'aggregate') throw new Error('synthetic aggregate crash')
+            return hermeticEvalJson(req)
+          }
+        }
+      }),
+      /synthetic aggregate crash/
+    )
+    const usdLedger = JSON.parse(readFileSync(join(usdArch, 'vault', 'ledger.json'), 'utf8'))
+    const usdPubState = JSON.parse(readFileSync(join(usdArch, 'public', 'state.json'), 'utf8'))
+    // Arm 0 (complete): 20000 tokens -> $0.02; Arm 1 (subagent incomplete): $null -> observedFloorUsd is $0.02
+    assert.equal(usdLedger.experiments[0].budgetReceipt.observedBatchUsd, 0.02)
+    assert.equal(usdLedger.cost.totals.observedFloorUsd, 0.02)
+    assert.equal(usdPubState.budget.overage.costUsd, 0.01)
+    assert.equal(usdPubState.budget.overage.exceeded, true)
+    assert.equal(usdPubState.budget.remaining.costUsd, 0)
+    assert.equal(usdPubState.budget.guarantee.totalTokens, 'best_effort_incomplete_accounting')
+    assert.equal(usdPubState.budget.guarantee.costUsd, 'best_effort_incomplete_accounting')
+
+    // 5. Design Question: explicit cross-model candidate is rejected on validation (parity with holdout)
+    const xmArch = join(dir, 'arch-val-drift')
+    const xmLoaded = loadCampaignConfig({
+      version: 1,
+      campaign: 'val-drift',
+      autonomous: true,
+      seedVariant: { model: 'model-A' },
+      tasks: [{ id: 't1', sessionId: 's1', at: 0, spec: specPath }],
+      validation: {
+        tasks: [{ id: 'v1', sessionId: 'vs1', at: 0, spec: valSpecPath }],
+        repeats: 1
+      },
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: 2 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q-xm.json') },
+      reports: { enabled: false }
+    })
+    initLedger(xmLoaded, { archiveDir: xmArch, sandboxMode: 'unsafe_local' })
+    registerCandidate(xmArch, { name: 'cand-xm', variant: { model: 'model-B', system: 'xm' } })
+    const xmVal = runEvalStep(xmArch, { candidateId: 'cand-xm', split: 'validation' }, {
+      tools: {
+        runReplayJson: req => ({
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/replay',
+          action: 'compare',
+          parent: req.id,
+          repeats: 1,
+          arms: req.variants.map((v, i) => ({
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `xm-${i}`,
+            model: v.name === 'baseline' ? 'model-A' : 'model-B',
+            status: 'completed',
+            finalText: 'VOK',
+            steps: 1,
+            usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+            tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+            subagents: { count: 0, accountingComplete: true }
+          }))
+        }),
+        runEvalJson: hermeticEvalJson
+      }
+    })
+    assert.equal(xmVal.experiment.status, 'rejected')
+    assert.equal(xmVal.experiment.modelConsistency, 'mismatch')
+    assert.equal(JSON.parse(readFileSync(join(xmArch, 'public', 'candidates', 'cand-xm', 'candidate.json'), 'utf8')).validation.modelConsistency, 'mismatch')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
 
 
