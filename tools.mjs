@@ -65,7 +65,7 @@ export function resolveWin32Command(bin, args, { platform = process.platform, en
   return { command: found, args, windowsVerbatimArguments: false }
 }
 
-function spawnBin(bin, args, spawnOpts) {
+export function spawnBin(bin, args, spawnOpts) {
   if (/\.(?:[cm]?js)$/i.test(bin) && existsSync(bin)) {
     return spawnSync(process.execPath, [bin, ...args], spawnOpts)
   }
@@ -494,11 +494,14 @@ export function runPreflightCheck(context, checkCfg, opts = {}) {
 }
 
 export function createDefaultTools(opts = {}) {
-  return {
+  const tools = {
     runReplayJson: req => runReplayJson(req, opts),
+    inspectReplayDiagnostic: req => runReplayJson(req, opts),
     runEvalJson: req => runEvalJson(req, opts),
     runReader: (artifact, readerOpts) => runReader(artifact, readerOpts, opts),
     runProposer: (payload, proposerCfg, propOpts) => runProposer(payload, proposerCfg, { ...opts, ...propOpts }),
     runPreflightCheck: (context, checkCfg, checkOpts) => runPreflightCheck(context, checkCfg, { ...opts, ...checkOpts })
   }
+  Object.defineProperty(tools, '__isDefaultCliTools', { value: true, enumerable: false })
+  return tools
 }

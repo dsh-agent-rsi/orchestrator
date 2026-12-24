@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { writeJsonAtomic, writeTextAtomic } from './archive.mjs'
@@ -13,6 +13,7 @@ const CODE_EXTS = new Set(['.mjs', '.js', '.cjs'])
 const DATA_EXTS = new Set(['.yml', '.yaml', '.json'])
 const RESOLVE_EXTS = ['', '.mjs', '.js', '.cjs', '.json']
 const INLINE_TEXT_FIELDS = ['system', 'prompt', 'inject']
+const realpathNative = realpathSync.native ?? realpathSync
 
 function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex')
@@ -45,15 +46,129 @@ function isDir(p) {
   }
 }
 
-function resolveWithExts(baseDir, ref) {
+function isSameOrInsidePath(childPath, rootPath) {
+  const a = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath
+  const b = process.platform === 'win32' ? childPath.toLowerCase() : childPath
+  if (a === b) return true
+  const rel = relative(a, b)
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)
+}
+
+function isStrictlyInsidePath(childPath, rootPath) {
+  const a = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath
+  const b = process.platform === 'win32' ? childPath.toLowerCase() : childPath
+  if (a === b) return false
+  const rel = relative(a, b)
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)
+}
+
+function permissionDeniedError(message) {
+  const err = new Error(message)
+  err.code = 'PERMISSION_DENIED'
+  return err
+}
+
+function buildSnapshotPathGuard({ allowedPatchRoot = null, forbiddenRoots = [], forbiddenFiles = [] } = {}) {
+  const allowedLexicalRoot = allowedPatchRoot ? resolve(allowedPatchRoot) : null
+  const allowedRealRoot = allowedLexicalRoot && existsSync(allowedLexicalRoot)
+    ? realpathNative(allowedLexicalRoot)
+    : allowedLexicalRoot
+
+  const forbiddenRootPaths = []
+  for (const r of forbiddenRoots) {
+    if (!r) continue
+    const abs = resolve(r)
+    forbiddenRootPaths.push(abs)
+    if (existsSync(abs)) {
+      try { forbiddenRootPaths.push(realpathNative(abs)) } catch { /* ignore */ }
+    }
+  }
+
+  const forbiddenFileSet = new Set()
+  for (const f of forbiddenFiles) {
+    if (!f) continue
+    const abs = resolve(f)
+    forbiddenFileSet.add(process.platform === 'win32' ? abs.toLowerCase() : abs)
+    if (existsSync(abs)) {
+      try {
+        const real = realpathNative(abs)
+        forbiddenFileSet.add(process.platform === 'win32' ? real.toLowerCase() : real)
+      } catch { /* ignore */ }
+    }
+  }
+
+  function assertLexicalPatchCandidate(candidatePath) {
+    if (!allowedLexicalRoot) return
+    const abs = resolve(candidatePath)
+    if (!isStrictlyInsidePath(abs, allowedLexicalRoot) && !isStrictlyInsidePath(abs, allowedRealRoot)) {
+      throw permissionDeniedError(`Permission denied: patch file escapes research workspace: ${candidatePath}`)
+    }
+  }
+
+  function assertAllowedFile(filePath, { enforcePatchRoot = false } = {}) {
+    const abs = resolve(filePath)
+    if (enforcePatchRoot) assertLexicalPatchCandidate(abs)
+
+    let real
+    try {
+      real = realpathNative(abs)
+    } catch {
+      const lst = lstatSync(abs, { throwIfNoEntry: false })
+      if (enforcePatchRoot && lst?.isSymbolicLink()) {
+        throw permissionDeniedError(`Permission denied: broken or external symlink in harness patch: ${filePath}`)
+      }
+      throw new Error(`Variant patch file not found: ${abs}`)
+    }
+
+    if (enforcePatchRoot && allowedRealRoot && !isStrictlyInsidePath(real, allowedRealRoot)) {
+      throw permissionDeniedError(`Permission denied: patch file escapes research workspace: ${filePath}`)
+    }
+
+    const normAbs = process.platform === 'win32' ? abs.toLowerCase() : abs
+    const normReal = process.platform === 'win32' ? real.toLowerCase() : real
+    if (forbiddenFileSet.has(normAbs) || forbiddenFileSet.has(normReal)) {
+      throw permissionDeniedError(`Permission denied: harness snapshot cannot include protected evaluation file: ${filePath}`)
+    }
+    for (const fRoot of forbiddenRootPaths) {
+      if (isSameOrInsidePath(abs, fRoot) || isSameOrInsidePath(real, fRoot)) {
+        throw permissionDeniedError(`Permission denied: harness snapshot cannot include vault file: ${filePath}`)
+      }
+    }
+    return real
+  }
+
+  return {
+    enforcePatchRoot: Boolean(allowedLexicalRoot),
+    assertLexicalPatchCandidate,
+    assertAllowedFile
+  }
+}
+
+function resolveWithExts(baseDir, ref, pathGuard = null) {
   if (typeof ref !== 'string' || !ref.trim() || ref.includes('\0')) return null
   const clean = ref.split(/[?#]/)[0]
   if (!clean || (!clean.startsWith('./') && !clean.startsWith('../') && !clean.startsWith('.\\') && !clean.startsWith('..\\'))) {
     return null
   }
+  if (pathGuard?.enforcePatchRoot) {
+    pathGuard.assertLexicalPatchCandidate(resolve(baseDir, clean))
+  }
   for (const ext of RESOLVE_EXTS) {
     const candidate = resolve(baseDir, clean + ext)
-    if (isFile(candidate)) return candidate
+    if (pathGuard?.enforcePatchRoot) {
+      pathGuard.assertLexicalPatchCandidate(candidate)
+    }
+    const lst = lstatSync(candidate, { throwIfNoEntry: false })
+    if (!lst) continue
+    if (lst.isSymbolicLink()) {
+      if (pathGuard) pathGuard.assertAllowedFile(candidate, { enforcePatchRoot: pathGuard.enforcePatchRoot })
+      if (isFile(candidate)) return candidate
+      continue
+    }
+    if (lst.isFile()) {
+      if (pathGuard) pathGuard.assertAllowedFile(candidate, { enforcePatchRoot: pathGuard.enforcePatchRoot })
+      return candidate
+    }
   }
   return null
 }
@@ -172,9 +287,13 @@ function walkDirectoryFiles(dirPath, out, seen) {
   }
 }
 
-function walkTransitiveFiles(entryFile, out, seen) {
+function walkTransitiveFiles(entryFile, out, seen, pathGuard = null) {
   const abs = resolve(entryFile)
-  if (seen.has(abs) || !isFile(abs)) return
+  if (seen.has(abs)) return
+  if (pathGuard) {
+    pathGuard.assertAllowedFile(abs, { enforcePatchRoot: pathGuard.enforcePatchRoot })
+  }
+  if (!isFile(abs)) return
   seen.add(abs)
   out.push(abs)
   if (out.length > MAX_SNAPSHOT_FILES) {
@@ -199,14 +318,14 @@ function walkTransitiveFiles(entryFile, out, seen) {
     }
     if (parsed !== null) {
       for (const ref of collectYamlRelativeRefs(parsed)) {
-        const target = resolveWithExts(dir, ref)
-        if (target) walkTransitiveFiles(target, out, seen)
+        const target = resolveWithExts(dir, ref, pathGuard)
+        if (target) walkTransitiveFiles(target, out, seen, pathGuard)
       }
     }
   } else {
     for (const ref of extractJsRelativeImports(text)) {
-      const target = resolveWithExts(dir, ref)
-      if (target) walkTransitiveFiles(target, out, seen)
+      const target = resolveWithExts(dir, ref, pathGuard)
+      if (target) walkTransitiveFiles(target, out, seen, pathGuard)
     }
   }
 }
@@ -375,15 +494,26 @@ export function verifyHarnessSnapshot(candidate) {
 
 export function materializeHarnessSnapshot({
   archiveDir,
+  harnessRootDir = null,
   baseDir,
   candidateId,
   parentId = null,
+  parentIds = undefined,
   variant = {},
   variantDelta = {},
   parentCandidate = null,
-  includeFiles = []
+  includeFiles = [],
+  allowedPatchRoot = null,
+  forbiddenRoots = [],
+  forbiddenFiles = []
 }) {
-  const harnessDir = join(archiveDir, 'candidates', candidateId, 'harness')
+  const normalizedParentIds = Array.isArray(parentIds)
+    ? [...parentIds]
+    : (parentId !== null && parentId !== undefined ? [parentId] : [])
+  const effectiveParentId = parentId ?? normalizedParentIds[0] ?? null
+  const harnessDir = harnessRootDir
+    ? resolve(harnessRootDir)
+    : join(archiveDir, 'candidates', candidateId, 'harness')
   rmSync(harnessDir, { recursive: true, force: true })
   mkdirSync(harnessDir, { recursive: true })
 
@@ -416,25 +546,43 @@ export function materializeHarnessSnapshot({
       execVariant.patch = join(harnessDir, patchSnapshotRelPath)
     }
   } else if (variant.patch !== undefined || includeFiles.length > 0) {
+    const pathGuard = buildSnapshotPathGuard({
+      allowedPatchRoot,
+      forbiddenRoots,
+      forbiddenFiles
+    })
     const discovered = []
     const seen = new Set()
     let resolvedPatch = null
     if (variant.patch !== undefined) {
       resolvedPatch = resolve(variant.patch)
+      if (pathGuard.enforcePatchRoot) {
+        pathGuard.assertLexicalPatchCandidate(resolvedPatch)
+        const lst = lstatSync(resolvedPatch, { throwIfNoEntry: false })
+        if (lst?.isSymbolicLink()) {
+          pathGuard.assertAllowedFile(resolvedPatch, { enforcePatchRoot: true })
+        }
+      }
       if (!isFile(resolvedPatch)) {
         throw new Error(`Variant patch file not found: ${resolvedPatch}`)
       }
-      walkTransitiveFiles(resolvedPatch, discovered, seen)
+      pathGuard.assertAllowedFile(resolvedPatch, { enforcePatchRoot: pathGuard.enforcePatchRoot })
+      walkTransitiveFiles(resolvedPatch, discovered, seen, pathGuard)
     }
     for (const rawInc of includeFiles) {
       const incPath = isAbsolute(rawInc) ? resolve(rawInc) : resolve(baseDir, rawInc)
       if (isFile(incPath)) {
+        pathGuard.assertAllowedFile(incPath, { enforcePatchRoot: false })
         if (!seen.has(incPath)) {
           seen.add(incPath)
           discovered.push(incPath)
         }
       } else if (isDir(incPath)) {
+        const beforeLen = discovered.length
         walkDirectoryFiles(incPath, discovered, seen)
+        for (let i = beforeLen; i < discovered.length; i++) {
+          pathGuard.assertAllowedFile(discovered[i], { enforcePatchRoot: false })
+        }
       } else {
         throw new Error(`Harness include file/directory not found: ${incPath}`)
       }
@@ -478,7 +626,8 @@ export function materializeHarnessSnapshot({
   const manifest = {
     schemaVersion: 1,
     candidateId,
-    parentId,
+    parentId: effectiveParentId,
+    ...(Array.isArray(parentIds) && { parentIds: normalizedParentIds }),
     manifestHash,
     filesHash,
     patchSnapshotRelPath,
@@ -749,6 +898,107 @@ export function evaluateMutationBudget({
     totalChars: complexity.totalChars,
     totalLines: complexity.totalLines,
     violations
+  }
+}
+
+export function diffCandidateSnapshots(candA, candB) {
+  if (!candA || typeof candA !== 'object') throw new Error('diffCandidateSnapshots requires candidateA')
+  if (!candB || typeof candB !== 'object') throw new Error('diffCandidateSnapshots requires candidateB')
+
+  const manifestA = candA.harness ? verifyHarnessSnapshot(candA) : { files: [], complexity: null }
+  const manifestB = candB.harness ? verifyHarnessSnapshot(candB) : { files: [], complexity: null }
+  const varA = candA.variant ?? {}
+  const varB = candB.variant ?? {}
+  const dirA = candA.harness?.dir ?? null
+  const dirB = candB.harness?.dir ?? null
+
+  let totalChangedLines = 0
+  let totalChangedChars = 0
+  const inlineChanges = []
+  const changedFields = []
+
+  for (const field of VARIANT_FIELDS) {
+    if (field === 'patch') continue
+    if (varA[field] === varB[field]) continue
+    changedFields.push(field)
+    let changedLines = 0
+    let changedChars = 0
+    if (INLINE_TEXT_FIELDS.includes(field)) {
+      const d = countLineAndCharDiff(varA[field] ?? '', varB[field] ?? '')
+      changedLines = d.changedLines
+      changedChars = d.changedChars
+      totalChangedLines += changedLines
+      totalChangedChars += changedChars
+    }
+    inlineChanges.push({
+      field,
+      before: varA[field] ?? null,
+      after: varB[field] ?? null,
+      changedLines,
+      changedChars
+    })
+  }
+
+  const filesA = new Map((manifestA.files ?? []).map(f => [f.logicalPath, f]))
+  const filesB = new Map((manifestB.files ?? []).map(f => [f.logicalPath, f]))
+  const allLogical = [...new Set([...filesA.keys(), ...filesB.keys()])].sort()
+  const fileChanges = []
+  const changedFiles = []
+
+  for (const logicalPath of allLogical) {
+    const fa = filesA.get(logicalPath) ?? null
+    const fb = filesB.get(logicalPath) ?? null
+    if (fa && fb && fa.sha256 === fb.sha256) continue
+    changedFiles.push(logicalPath)
+    const status = !fa ? 'added' : (!fb ? 'removed' : 'modified')
+    const textA = fa && dirA && existsSync(join(dirA, fa.snapshotRelPath))
+      ? readFileSync(join(dirA, fa.snapshotRelPath), 'utf8')
+      : ''
+    const textB = fb && dirB && existsSync(join(dirB, fb.snapshotRelPath))
+      ? readFileSync(join(dirB, fb.snapshotRelPath), 'utf8')
+      : ''
+    const diff = countLineAndCharDiff(textA, textB)
+    totalChangedLines += diff.changedLines
+    totalChangedChars += diff.changedChars
+    fileChanges.push({
+      logicalPath,
+      status,
+      sha256Before: fa?.sha256 ?? null,
+      sha256After: fb?.sha256 ?? null,
+      changedLines: diff.changedLines,
+      changedChars: diff.changedChars
+    })
+  }
+
+  if ((varA.patch !== undefined) !== (varB.patch !== undefined) || changedFiles.length > 0) {
+    changedFields.push('patch')
+  }
+
+  const compA = candA.complexity ?? manifestA.complexity ?? null
+  const compB = candB.complexity ?? manifestB.complexity ?? null
+  const complexityDelta = compA && compB
+    ? {
+      totalCharsDelta: (compB.totalChars ?? 0) - (compA.totalChars ?? 0),
+      totalLinesDelta: (compB.totalLines ?? 0) - (compA.totalLines ?? 0),
+      fileCountDelta: (compB.fileCount ?? 0) - (compA.fileCount ?? 0),
+      systemCharsDelta: (compB.systemChars ?? 0) - (compA.systemChars ?? 0)
+    }
+    : null
+
+  return {
+    candidateA: candA.id ?? null,
+    candidateB: candB.id ?? null,
+    manifestHashA: candA.harness?.manifestHash ?? manifestA.manifestHash ?? null,
+    manifestHashB: candB.harness?.manifestHash ?? manifestB.manifestHash ?? null,
+    identical: changedFields.length === 0 && changedFiles.length === 0,
+    changedFields,
+    changedFiles,
+    inlineChanges,
+    fileChanges,
+    totalChangedFiles: changedFiles.length,
+    totalChangedLines,
+    totalChangedChars,
+    complexityDelta
   }
 }
 

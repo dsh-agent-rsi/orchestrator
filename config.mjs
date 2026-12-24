@@ -3,17 +3,48 @@ import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
-export const ACTIONS = Object.freeze(['validate', 'discover', 'run', 'status', 'report', 'verify'])
+export const ACTIONS = Object.freeze([
+  'validate',
+  'discover',
+  'run',
+  'status',
+  'report',
+  'verify',
+  'init',
+  'register',
+  'eval-step',
+  'query',
+  'diff-candidates',
+  'export',
+  'serve',
+  'agent-exec'
+])
+export const AGENT_ALLOWED_ACTIONS = Object.freeze(['register', 'eval-step', 'query', 'diff-candidates'])
 export const TARGET_MODES = Object.freeze(['root', 'subagent'])
 export const SELECTION_POLICIES = Object.freeze(['best', 'pareto', 'latest_admitted', 'explore_ucb'])
 export const BASELINE_MODES = Object.freeze(['seed', 'parent'])
 export const ADMISSION_MODES = Object.freeze(['pass', 'improve_or_maintain', 'pareto_non_dominated'])
-export const CANDIDATE_STATUSES = Object.freeze(['seed', 'admitted', 'rejected', 'inconclusive', 'error'])
+export const CANDIDATE_STATUSES = Object.freeze(['seed', 'registered', 'admitted', 'rejected', 'inconclusive', 'error'])
 export const CANDIDATE_STAGES = Object.freeze(['mutation', 'preflight', 'canary', 'full', 'validation'])
 export const PREFLIGHT_WHEN = Object.freeze(['always', 'has_patch'])
 export const PREFLIGHT_FORMATS = Object.freeze(['exit_code', 'json'])
 export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals', 'eval_tampered', 'harness_tampered'])
 export const REPORT_FORMATS = Object.freeze(['html', 'md'])
+export const WORKSPACE_MODES = Object.freeze(['persistent', 'ephemeral', 'inherit'])
+export const SANDBOX_MODES = Object.freeze(['auto', 'bwrap', 'container', 'unsafe_local'])
+export const ISOLATION_LEVELS = Object.freeze(['bwrap_namespace', 'container', 'process_untrusted'])
+export const EXPERIMENT_SPLITS = Object.freeze(['search', 'validation'])
+export const EXECUTION_MODES = Object.freeze(['checkpoint_fork', 'fresh_episode'])
+export const COMPARABILITY_LEVELS = Object.freeze(['canonical_full', 'subset_paired', 'insufficient_evidence', 'incomparable'])
+export const QUERY_VIEWS = Object.freeze(['overview', 'candidates', 'experiments', 'runs', 'tasks_matrix', 'budget'])
+export const COST_COVERAGES = Object.freeze(['measured', 'estimated', 'untracked', 'none'])
+export const USAGE_TOKEN_FIELDS = Object.freeze([
+  'inputTokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'outputTokens',
+  'reasoningTokens'
+])
 export const VARIANT_FIELDS = Object.freeze([
   'inject',
   'prompt',
@@ -38,6 +69,7 @@ const TOP_KEYS = new Set([
   'version',
   'campaign',
   'project',
+  'autonomous',
   'tasks',
   'repeats',
   'seedVariant',
@@ -53,10 +85,13 @@ const TOP_KEYS = new Set([
   'validation',
   'holdout',
   'reports',
-  'budget'
+  'budget',
+  'pricing',
+  'workspace',
+  'sandbox'
 ])
 const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'maxSteps', 'maxTreeSteps', 'account', 'targetMode'])
-const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'variant'])
+const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'parentIds', 'variant'])
 const PROPOSER_KEYS = new Set(['command', 'timeoutMs', 'env', 'config', 'maxProposalsPerRound'])
 const ADMISSION_KEYS = new Set([
   'mode',
@@ -95,7 +130,18 @@ const CANARY_KEYS = new Set(['tasks', 'repeats', 'admission', 'aggregateConfig']
 const VALIDATION_KEYS = new Set(['tasks', 'repeats', 'baselineMode', 'admission', 'aggregateConfig'])
 const HOLDOUT_KEYS = new Set(['version', 'project', 'tasks', 'repeats', 'admission', 'aggregateConfig'])
 const REPORTS_KEYS = new Set(['enabled', 'formats'])
-const BUDGET_KEYS = new Set(['maxRounds', 'maxCandidates', 'maxReplayCalls', 'maxConsecutiveErrors'])
+const BUDGET_KEYS = new Set([
+  'maxRounds',
+  'maxCandidates',
+  'maxReplayCalls',
+  'maxConsecutiveErrors',
+  'maxCostUsd',
+  'maxTotalTokens',
+  'maxValidationCalls',
+  'untrackedSources'
+])
+const WORKSPACE_KEYS = new Set(['mode', 'dir', 'inheritFrom'])
+const SANDBOX_KEYS = new Set(['mode', 'quotaRegistryPath', 'containerImage'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
 
 export function isPlainObject(value) {
@@ -235,7 +281,111 @@ function parseConfigInput(input) {
   throw new Error('Campaign config must be a file path or JSON object')
 }
 
-export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPath = null } = {}) {
+function finiteNonNegOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+export function validatePricingTable(raw, label = 'pricing') {
+  if (!isPlainObject(raw)) throw new Error(`Invalid ${label}: expected object mapping model IDs to per-1M rates`)
+  const table = {}
+  for (const [rawModel, entry] of Object.entries(raw)) {
+    const model = rawModel.trim()
+    if (!model) throw new Error(`Invalid ${label}: model key cannot be empty`)
+    if (!isPlainObject(entry)) throw new Error(`Invalid ${label}.${model}: expected rate object`)
+    const allowed = new Set(['input_miss', 'input_hit', 'cache_write', 'output', 'reasoning', 'inputMiss', 'inputHit', 'cacheWrite'])
+    for (const k of Object.keys(entry)) {
+      if (!allowed.has(k)) throw new Error(`Unknown ${label}.${model} key: ${k}`)
+    }
+    const inputMiss = finiteNonNegOrNull(entry.input_miss ?? entry.inputMiss)
+    const output = finiteNonNegOrNull(entry.output)
+    if (inputMiss === null || output === null) {
+      throw new Error(`Invalid ${label}.${model}: requires finite non-negative input_miss (or inputMiss) and output rates per 1M tokens`)
+    }
+    const inputHit = finiteNonNegOrNull(entry.input_hit ?? entry.inputHit) ?? inputMiss
+    const cacheWrite = finiteNonNegOrNull(entry.cache_write ?? entry.cacheWrite) ?? inputMiss
+    const reasoning = finiteNonNegOrNull(entry.reasoning) ?? output
+    table[model.toLowerCase()] = {
+      inputMiss,
+      inputHit,
+      cacheWrite,
+      output,
+      reasoning
+    }
+  }
+  return table
+}
+
+export function computeUsageCostUsd(usage, model, pricingTable) {
+  if (!isPlainObject(usage) || !isPlainObject(pricingTable)) {
+    return { known: false, usd: null, complete: false }
+  }
+  const key = typeof model === 'string' && model.trim()
+    ? model.trim().toLowerCase()
+    : (pricingTable['*'] ? '*' : '')
+  const rates = pricingTable[key] ?? pricingTable['*'] ?? null
+  if (!rates) {
+    return { known: false, usd: null, complete: false }
+  }
+  const inputMiss = finiteNonNegOrNull(usage.inputTokens)
+  const output = finiteNonNegOrNull(usage.outputTokens)
+  if (inputMiss === null || output === null) {
+    return { known: true, usd: null, complete: false }
+  }
+  const cacheRead = finiteNonNegOrNull(usage.cacheReadTokens) ?? 0
+  const cacheWrite = finiteNonNegOrNull(usage.cacheWriteTokens) ?? 0
+  const reasoning = finiteNonNegOrNull(usage.reasoningTokens) ?? 0
+  const allFieldsPresent = USAGE_TOKEN_FIELDS.every(f => usage[f] === undefined || finiteNonNegOrNull(usage[f]) !== null)
+  const usd =
+    (inputMiss / 1_000_000) * rates.inputMiss +
+    (cacheRead / 1_000_000) * rates.inputHit +
+    (cacheWrite / 1_000_000) * rates.cacheWrite +
+    (output / 1_000_000) * rates.output +
+    (reasoning / 1_000_000) * rates.reasoning
+  return {
+    known: true,
+    usd: Number(usd.toFixed(8)),
+    complete: allFieldsPresent
+  }
+}
+
+function validateWorkspaceConfig(rawWorkspace, { baseDir }) {
+  if (!isPlainObject(rawWorkspace)) throw new Error('Invalid workspace: expected object')
+  checkAllowedKeys(rawWorkspace, WORKSPACE_KEYS, 'workspace')
+  const mode = rawWorkspace.mode !== undefined
+    ? assertEnum(rawWorkspace.mode, WORKSPACE_MODES, 'workspace.mode')
+    : 'persistent'
+  const dir = rawWorkspace.dir !== undefined ? resolveMaybeRelative(rawWorkspace.dir, baseDir) : undefined
+  const inheritFrom = rawWorkspace.inheritFrom !== undefined ? resolveMaybeRelative(rawWorkspace.inheritFrom, baseDir) : undefined
+  if (mode === 'inherit' && !inheritFrom) {
+    throw new Error('Invalid workspace: workspace.inheritFrom is required when workspace.mode is "inherit"')
+  }
+  return {
+    mode,
+    ...(dir !== undefined && { dir }),
+    ...(inheritFrom !== undefined && { inheritFrom })
+  }
+}
+
+function validateSandboxConfig(rawSandbox, { baseDir }) {
+  if (!isPlainObject(rawSandbox)) throw new Error('Invalid sandbox: expected object')
+  checkAllowedKeys(rawSandbox, SANDBOX_KEYS, 'sandbox')
+  const mode = rawSandbox.mode !== undefined
+    ? assertEnum(rawSandbox.mode, SANDBOX_MODES, 'sandbox.mode')
+    : 'auto'
+  const quotaRegistryPath = rawSandbox.quotaRegistryPath !== undefined
+    ? resolveMaybeRelative(rawSandbox.quotaRegistryPath, baseDir)
+    : undefined
+  const containerImage = rawSandbox.containerImage !== undefined
+    ? assertNonEmptyString(rawSandbox.containerImage, 'sandbox.containerImage')
+    : undefined
+  return {
+    mode,
+    ...(quotaRegistryPath !== undefined && { quotaRegistryPath }),
+    ...(containerImage !== undefined && { containerImage })
+  }
+}
+
+export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPath = null, allowAutonomous = false } = {}) {
   if (!isPlainObject(raw)) throw new Error('Campaign config must be a YAML/JSON object')
   checkAllowedKeys(raw, TOP_KEYS, 'campaign config')
   if (raw.version !== 1) throw new Error('Campaign config version must be 1')
@@ -243,6 +393,11 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   const campaign = assertNonEmptyString(raw.campaign, 'campaign')
   if (!ID_RE.test(campaign))
     throw new Error(`Invalid campaign "${campaign}": must match ${ID_RE}`)
+
+  if (raw.autonomous !== undefined && typeof raw.autonomous !== 'boolean') {
+    throw new Error('Invalid autonomous: expected boolean')
+  }
+  const autonomous = raw.autonomous === true
 
   const tasks = validateTasks(raw.tasks, { baseDir, label: 'tasks' })
 
@@ -260,13 +415,46 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
       const name = validateCandidateName(entry.name)
       if (seenNames.has(name)) throw new Error(`Duplicate candidate name: ${name}`)
       const hypothesis = entry.hypothesis !== undefined ? assertNonEmptyString(entry.hypothesis, `${label}.hypothesis`) : null
-      const parentId = entry.parentId !== undefined ? assertNonEmptyString(entry.parentId, `${label}.parentId`) : 'seed'
-      if (parentId !== 'seed' && !seenNames.has(parentId)) {
-        throw new Error(`Invalid ${label}.parentId "${parentId}": must be "seed" or an earlier candidate name`)
+      let parentIds
+      let parentId
+      if (entry.parentIds !== undefined) {
+        if (!Array.isArray(entry.parentIds)) throw new Error(`Invalid ${label}.parentIds: expected array`)
+        const dedup = []
+        const seenParents = new Set()
+        for (let pi = 0; pi < entry.parentIds.length; pi++) {
+          const pid = assertNonEmptyString(entry.parentIds[pi], `${label}.parentIds[${pi}]`)
+          if (pid !== 'seed' && !seenNames.has(pid)) {
+            throw new Error(`Invalid ${label}.parentIds[${pi}] "${pid}": must be "seed" or an earlier candidate name`)
+          }
+          if (!seenParents.has(pid)) {
+            seenParents.add(pid)
+            dedup.push(pid)
+          }
+        }
+        parentIds = dedup
+        if (entry.parentId !== undefined) {
+          parentId = assertNonEmptyString(entry.parentId, `${label}.parentId`)
+          if (parentIds.length > 0 && parentIds[0] !== parentId) {
+            throw new Error(`Invalid ${label}: parentId "${parentId}" must match parentIds[0] "${parentIds[0]}"`)
+          }
+        } else {
+          parentId = parentIds[0] ?? 'seed'
+        }
+      } else {
+        parentId = entry.parentId !== undefined ? assertNonEmptyString(entry.parentId, `${label}.parentId`) : 'seed'
+        if (parentId !== 'seed' && !seenNames.has(parentId)) {
+          throw new Error(`Invalid ${label}.parentId "${parentId}": must be "seed" or an earlier candidate name`)
+        }
       }
       seenNames.add(name)
       const variant = validateVariant(entry.variant, { baseDir })
-      return { name, hypothesis, parentId, variant }
+      return {
+        name,
+        hypothesis,
+        parentId,
+        ...(parentIds !== undefined && { parentIds }),
+        variant
+      }
     })
   }
 
@@ -293,7 +481,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     }
   }
 
-  if (candidates.length === 0 && !proposer)
+  if (candidates.length === 0 && !proposer && !autonomous && !allowAutonomous)
     throw new Error('Campaign config must specify at least one candidate or a proposer')
 
   const selectionPolicy = raw.selectionPolicy !== undefined
@@ -318,8 +506,20 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   const validation = raw.validation !== undefined && raw.validation !== null
     ? validateValidation(raw.validation, { tasks, repeats, baseDir, project })
     : undefined
+  const holdoutConfigPath = typeof raw.holdout === 'string'
+    ? resolveMaybeRelative(raw.holdout, baseDir)
+    : null
   const holdout = raw.holdout !== undefined && raw.holdout !== null
     ? validateHoldout(raw.holdout, { baseDir, campaignTasks: tasks, validationTasks: validation?.tasks ?? [], project })
+    : undefined
+  const pricing = raw.pricing !== undefined && raw.pricing !== null
+    ? validatePricingTable(raw.pricing, 'pricing')
+    : undefined
+  const workspace = raw.workspace !== undefined && raw.workspace !== null
+    ? validateWorkspaceConfig(raw.workspace, { baseDir })
+    : undefined
+  const sandbox = raw.sandbox !== undefined && raw.sandbox !== null
+    ? validateSandboxConfig(raw.sandbox, { baseDir })
     : undefined
 
   let reports = { enabled: true, formats: ['html', 'md'] }
@@ -338,17 +538,42 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   const rawBudget = raw.budget ?? {}
   if (!isPlainObject(rawBudget)) throw new Error('Invalid budget: expected object')
   checkAllowedKeys(rawBudget, BUDGET_KEYS, 'budget')
+  let maxCostUsd
+  if (rawBudget.maxCostUsd !== undefined) {
+    if (typeof rawBudget.maxCostUsd !== 'number' || !Number.isFinite(rawBudget.maxCostUsd) || rawBudget.maxCostUsd <= 0) {
+      throw new Error('Invalid budget.maxCostUsd: expected positive finite number')
+    }
+    maxCostUsd = rawBudget.maxCostUsd
+  }
+  const maxTotalTokens = rawBudget.maxTotalTokens !== undefined
+    ? assertPositiveInt(rawBudget.maxTotalTokens, 'budget.maxTotalTokens')
+    : undefined
+  const maxValidationCalls = rawBudget.maxValidationCalls !== undefined
+    ? assertNonNegativeInt(rawBudget.maxValidationCalls, 'budget.maxValidationCalls', { max: 1000 })
+    : undefined
+  let untrackedSources
+  if (rawBudget.untrackedSources !== undefined) {
+    if (!Array.isArray(rawBudget.untrackedSources)) {
+      throw new Error('Invalid budget.untrackedSources: expected array of strings')
+    }
+    untrackedSources = [...new Set(rawBudget.untrackedSources.map((s, i) => assertNonEmptyString(s, `budget.untrackedSources[${i}]`).trim()))]
+  }
   const budget = {
     maxRounds: rawBudget.maxRounds !== undefined ? assertNonNegativeInt(rawBudget.maxRounds, 'budget.maxRounds') : (proposer ? 3 : 0),
     maxCandidates: rawBudget.maxCandidates !== undefined ? assertPositiveInt(rawBudget.maxCandidates, 'budget.maxCandidates') : 20,
     maxReplayCalls: rawBudget.maxReplayCalls !== undefined ? assertPositiveInt(rawBudget.maxReplayCalls, 'budget.maxReplayCalls') : 100,
-    maxConsecutiveErrors: rawBudget.maxConsecutiveErrors !== undefined ? assertPositiveInt(rawBudget.maxConsecutiveErrors, 'budget.maxConsecutiveErrors') : 3
+    maxConsecutiveErrors: rawBudget.maxConsecutiveErrors !== undefined ? assertPositiveInt(rawBudget.maxConsecutiveErrors, 'budget.maxConsecutiveErrors') : 3,
+    ...(maxCostUsd !== undefined && { maxCostUsd }),
+    ...(maxTotalTokens !== undefined && { maxTotalTokens }),
+    ...(maxValidationCalls !== undefined && { maxValidationCalls }),
+    ...(untrackedSources !== undefined && { untrackedSources })
   }
 
   const config = {
     version: 1,
     campaign,
     ...(project !== undefined && { project }),
+    ...(raw.autonomous !== undefined && { autonomous }),
     tasks,
     repeats,
     seedVariant,
@@ -363,16 +588,29 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     ...(canary !== undefined && { canary }),
     ...(validation !== undefined && { validation }),
     ...(holdout !== undefined && { holdout }),
+    ...(pricing !== undefined && { pricing }),
+    ...(workspace !== undefined && { workspace }),
+    ...(sandbox !== undefined && { sandbox }),
     reports,
     budget
   }
-  // Exclude budget and holdout from configHash so budgets or post-search holdout verification
-  // can be supplied/updated on --resume without invalidating the search archive.
-  const { budget: _budget, holdout: _holdout, ...hashableConfig } = config
+  // Exclude operational runtime/budget/holdout settings from configHash so budgets, pricing,
+  // sandbox mode, or post-search holdout verification can be supplied/updated on --resume
+  // without invalidating the search archive.
+  const {
+    budget: _budget,
+    holdout: _holdout,
+    autonomous: _autonomous,
+    pricing: _pricing,
+    workspace: _workspace,
+    sandbox: _sandbox,
+    ...hashableConfig
+  } = config
   return {
     config,
     configHash: hashObject(hashableConfig),
     configPath,
+    ...(holdoutConfigPath && { holdoutConfigPath }),
     baseDir
   }
 }
@@ -729,7 +967,7 @@ export function maxReplayCallsPerCandidate(config) {
   return fullCalls + canaryExtra + validationCalls
 }
 
-export function loadCampaignConfig(input) {
+export function loadCampaignConfig(input, opts = {}) {
   const { raw, configPath, baseDir } = parseConfigInput(input)
-  return validateCampaignConfig(raw, { configPath, baseDir })
+  return validateCampaignConfig(raw, { ...opts, configPath, baseDir })
 }

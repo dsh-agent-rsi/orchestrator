@@ -3,9 +3,24 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { loadArchive, renderArchiveSummaryMd, writeTextAtomic } from './archive.mjs'
-import { ACTIONS, assertNonEmptyString, loadCampaignConfig } from './config.mjs'
+import { ACTIONS, assertNonEmptyString, isPlainObject, loadCampaignConfig } from './config.mjs'
 import { discoverProjectTargets, discoverTargets } from './discover.mjs'
-import { verifyHoldout, runCampaign } from './loop.mjs'
+import {
+  diffCandidates,
+  exportCandidate,
+  getLedgerSandboxContext,
+  initLedger,
+  queryLedger,
+  registerCandidate,
+  runEvalStep
+} from './ledger.mjs'
+import { runCampaign, verifyHoldout } from './loop.mjs'
+import {
+  runAgentInSandbox,
+  sendControllerRpc,
+  serveControllerStdio,
+  startControllerServer
+} from './sandbox.mjs'
 import { createDefaultTools } from './tools.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
@@ -14,6 +29,14 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   validate --config <FILE>
   discover (--id <SESSION_ID> [--project <NAME>] | --record <RECORD.json> | --project <NAME>) [--store <DIR>] [--strategy auto|before_delegation|task_start|before_failure|last_end] [--replay-bin <BIN>] [--replay-timeout-ms N]
   run --config <FILE> --archive <DIR> [--resume] [--include-internal-errors] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  init --config <FILE> --archive <DIR> [--resume] [--workspace-mode persistent|ephemeral|inherit] [--workspace-dir <DIR>] [--inherit-from <DIR>] [--sandbox-mode auto|bwrap|container|unsafe_local] [--quota-registry <FILE>] [--reset-project-validation-quota]
+  register [--archive <DIR>] --name <ID> [--parent <ID> | --parents <ID1,ID2>] [--hypothesis <TEXT>] [--system <TEXT>] [--prompt <TEXT> | --inject <TEXT>] [--patch <FILE>]
+  eval-step [--archive <DIR>] --candidate <ID> [--baseline <ID>] [--split search|validation] [--tasks <T1,T2>] [--repeats N] [--no-merge-prior] [--calibration]
+  query [--archive <DIR>] [--view overview|candidates|experiments|runs|tasks_matrix|budget] [--candidates <C1,C2>] [--tasks <T1,T2>] [--context-hash <HASH>] [--comparability canonical_full|subset_paired|insufficient_evidence|incomparable] [--status <STATUS>] [--split search|validation]
+  diff-candidates [--archive <DIR>] --candidate-a <ID> --candidate-b <ID> [--context-hash <HASH>]
+  export --archive <DIR> --out <DIR> [--candidate <ID>]
+  serve --archive <DIR> (--stdio | [--socket <PATH>]) [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  agent-exec --archive <DIR> --command <CMD> [--timeout-ms N] [--sandbox-mode auto|bwrap|container|unsafe_local] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>]
   verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   status --archive <DIR> [--include-internal-errors]
   report --archive <DIR> [--out <FILE>]
@@ -21,10 +44,33 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   --version  Print version.
   --help     Print help.`
 
+const TOOL_BIN_KEYS = ['replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']
+
 const ALLOWED_KEYS_BY_ACTION = {
   validate: new Set(['action', 'config']),
   discover: new Set(['action', 'id', 'record', 'project', 'store', 'strategy', 'replayBin', 'replayTimeoutMs']),
-  run: new Set(['action', 'config', 'archive', 'resume', 'includeInternalErrors', 'replayBin', 'evalBin', 'readerBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  run: new Set(['action', 'config', 'archive', 'resume', 'includeInternalErrors', ...TOOL_BIN_KEYS]),
+  init: new Set([
+    'action', 'config', 'archive', 'resume',
+    'workspaceMode', 'workspaceDir', 'inheritFrom',
+    'sandboxMode', 'quotaRegistryPath', 'resetValidationQuota'
+  ]),
+  register: new Set([
+    'action', 'archive', 'name', 'parentId', 'parentIds', 'hypothesis', 'workspaceRef',
+    'variant', 'system', 'prompt', 'inject', 'patch', ...TOOL_BIN_KEYS
+  ]),
+  'eval-step': new Set([
+    'action', 'archive', 'candidateId', 'candidate', 'baselineId', 'baseline',
+    'split', 'tasks', 'repeats', 'mergePriorRuns', 'calibration', ...TOOL_BIN_KEYS
+  ]),
+  query: new Set([
+    'action', 'archive', 'view', 'candidateIds', 'taskIds', 'baseContextHash',
+    'comparability', 'status', 'split'
+  ]),
+  'diff-candidates': new Set(['action', 'archive', 'candidateA', 'candidateB', 'baseContextHash']),
+  export: new Set(['action', 'archive', 'candidateId', 'candidate', 'outDir', 'out']),
+  serve: new Set(['action', 'archive', 'socket', 'stdio', ...TOOL_BIN_KEYS]),
+  'agent-exec': new Set(['action', 'archive', 'command', 'timeoutMs', 'sandboxMode', 'env', ...TOOL_BIN_KEYS]),
   verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
   status: new Set(['action', 'archive', 'includeInternalErrors']),
   report: new Set(['action', 'archive', 'out'])
@@ -43,6 +89,12 @@ function parsePositiveIntFlag(raw, flag) {
   const n = Number(raw)
   if (!Number.isSafeInteger(n) || n < 1) throw new Error(`Invalid ${flag}: expected positive integer`)
   return n
+}
+
+function parseCsvList(raw, flag) {
+  const parts = String(raw).split(',').map(s => s.trim()).filter(Boolean)
+  if (parts.length === 0) throw new Error(`Invalid ${flag}: expected non-empty comma-separated list`)
+  return parts
 }
 
 function takeValue(args, flag) {
@@ -74,8 +126,45 @@ export function parseArgs(args) {
       case '--project': req.project = takeValue(rest, arg); break
       case '--strategy': req.strategy = takeValue(rest, arg); break
       case '--out': req.out = takeValue(rest, arg); break
+      case '--out-dir': req.outDir = takeValue(rest, arg); break
       case '--holdout': req.holdout = takeValue(rest, arg); break
       case '--candidate': req.candidate = takeValue(rest, arg); break
+      case '--candidate-id': req.candidateId = takeValue(rest, arg); break
+      case '--baseline': req.baseline = takeValue(rest, arg); break
+      case '--baseline-id': req.baselineId = takeValue(rest, arg); break
+      case '--candidate-a': req.candidateA = takeValue(rest, arg); break
+      case '--candidate-b': req.candidateB = takeValue(rest, arg); break
+      case '--name': req.name = takeValue(rest, arg); break
+      case '--parent': req.parentId = takeValue(rest, arg); break
+      case '--parents': req.parentIds = parseCsvList(takeValue(rest, arg), arg); break
+      case '--hypothesis': req.hypothesis = takeValue(rest, arg); break
+      case '--system': req.system = takeValue(rest, arg); break
+      case '--prompt': req.prompt = takeValue(rest, arg); break
+      case '--inject': req.inject = takeValue(rest, arg); break
+      case '--patch': req.patch = takeValue(rest, arg); break
+      case '--split': req.split = takeValue(rest, arg); break
+      case '--tasks':
+        if (action === 'query') req.taskIds = parseCsvList(takeValue(rest, arg), arg)
+        else req.tasks = parseCsvList(takeValue(rest, arg), arg)
+        break
+      case '--candidates': req.candidateIds = parseCsvList(takeValue(rest, arg), arg); break
+      case '--repeats': req.repeats = parsePositiveIntFlag(takeValue(rest, arg), arg); break
+      case '--no-merge-prior': req.mergePriorRuns = false; break
+      case '--calibration': req.calibration = true; break
+      case '--view': req.view = takeValue(rest, arg); break
+      case '--context-hash': req.baseContextHash = takeValue(rest, arg); break
+      case '--comparability': req.comparability = takeValue(rest, arg); break
+      case '--status': req.status = takeValue(rest, arg); break
+      case '--workspace-mode': req.workspaceMode = takeValue(rest, arg); break
+      case '--workspace-dir': req.workspaceDir = takeValue(rest, arg); break
+      case '--inherit-from': req.inheritFrom = takeValue(rest, arg); break
+      case '--sandbox-mode': req.sandboxMode = takeValue(rest, arg); break
+      case '--quota-registry': req.quotaRegistryPath = takeValue(rest, arg); break
+      case '--reset-project-validation-quota': req.resetValidationQuota = true; break
+      case '--socket': req.socket = takeValue(rest, arg); break
+      case '--stdio': req.stdio = true; break
+      case '--command': req.command = takeValue(rest, arg); break
+      case '--timeout-ms': req.timeoutMs = parsePositiveIntFlag(takeValue(rest, arg), arg); break
       case '--replay-bin': req.replayBin = takeValue(rest, arg); break
       case '--eval-bin': req.evalBin = takeValue(rest, arg); break
       case '--reader-bin': req.readerBin = takeValue(rest, arg); break
@@ -90,7 +179,7 @@ export function parseArgs(args) {
   return req
 }
 
-export function invoke(rawInput, { tools } = {}) {
+function validateCommonRequest(rawInput) {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
     throw new Error('Request must be a JSON object')
   }
@@ -109,14 +198,27 @@ export function invoke(rawInput, { tools } = {}) {
   if (rawInput.includeInternalErrors !== undefined && typeof rawInput.includeInternalErrors !== 'boolean') {
     throw new Error('Invalid includeInternalErrors: expected boolean')
   }
+  return action
+}
 
-  const activeTools = tools ?? createDefaultTools({
+function buildToolsAndOpts(rawInput, toolsOverride) {
+  const rawToolOpts = {
     replayBin: rawInput.replayBin,
     evalBin: rawInput.evalBin,
     readerBin: rawInput.readerBin,
     replayTimeoutMs: rawInput.replayTimeoutMs,
     evalTimeoutMs: rawInput.evalTimeoutMs
-  })
+  }
+  const activeTools = toolsOverride ?? createDefaultTools(rawToolOpts)
+  return { activeTools, rawToolOpts }
+}
+
+export function invoke(rawInput, { tools, agentContext = null } = {}) {
+  const action = validateCommonRequest(rawInput)
+  if (action === 'serve' || action === 'agent-exec') {
+    throw new Error(`Action "${action}" is asynchronous; call invokeAsync() instead`)
+  }
+  const { activeTools, rawToolOpts } = buildToolsAndOpts(rawInput, tools)
 
   if (action === 'validate') {
     if (rawInput.config === undefined) throw new Error('validate requires "config"')
@@ -128,6 +230,7 @@ export function invoke(rawInput, { tools } = {}) {
       valid: true,
       campaign: loaded.config.campaign,
       ...(loaded.config.project !== undefined && { project: loaded.config.project }),
+      ...(loaded.config.autonomous !== undefined && { autonomous: loaded.config.autonomous }),
       configHash: loaded.configHash,
       configPath: loaded.configPath,
       taskCount: loaded.config.tasks.length,
@@ -154,6 +257,8 @@ export function invoke(rawInput, { tools } = {}) {
           repeats: loaded.config.holdout.repeats
         }
       }),
+      ...(loaded.config.workspace !== undefined && { workspace: loaded.config.workspace }),
+      ...(loaded.config.sandbox !== undefined && { sandbox: loaded.config.sandbox }),
       selectionPolicy: loaded.config.selectionPolicy,
       baselineMode: loaded.config.baselineMode,
       budget: loaded.config.budget
@@ -195,6 +300,101 @@ export function invoke(rawInput, { tools } = {}) {
       action: 'discover',
       ...result
     }
+  }
+
+  if (action === 'init') {
+    if (rawInput.config === undefined) throw new Error('init requires "config"')
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const loaded = loadCampaignConfig(rawInput.config, { allowAutonomous: true })
+    const result = initLedger(loaded, {
+      archiveDir: resolve(rawInput.archive),
+      resume: Boolean(rawInput.resume),
+      workspaceMode: rawInput.workspaceMode,
+      workspaceDir: rawInput.workspaceDir ? resolve(rawInput.workspaceDir) : undefined,
+      inheritFrom: rawInput.inheritFrom ? resolve(rawInput.inheritFrom) : undefined,
+      sandboxMode: rawInput.sandboxMode,
+      quotaRegistryPath: rawInput.quotaRegistryPath ? resolve(rawInput.quotaRegistryPath) : undefined,
+      resetValidationQuota: Boolean(rawInput.resetValidationQuota)
+    })
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'init',
+      ...result
+    }
+  }
+
+  if (action === 'register') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const inlineVariant = isPlainObject(rawInput.variant) ? { ...rawInput.variant } : {}
+    for (const f of ['system', 'prompt', 'inject', 'patch']) {
+      if (rawInput[f] !== undefined && inlineVariant[f] === undefined) {
+        inlineVariant[f] = rawInput[f]
+      }
+    }
+    return registerCandidate(resolve(rawInput.archive), {
+      name: rawInput.name,
+      parentId: rawInput.parentId,
+      parentIds: rawInput.parentIds,
+      hypothesis: rawInput.hypothesis,
+      workspaceRef: rawInput.workspaceRef,
+      variant: inlineVariant
+    }, {
+      tools: activeTools,
+      isAgentChannel: Boolean(agentContext?.isAgentChannel),
+      agentWorkspaceDir: agentContext?.agentWorkspaceDir ?? null
+    })
+  }
+
+  if (action === 'eval-step') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const candidateId = rawInput.candidateId ?? rawInput.candidate
+    const hasBaselineKey = Object.hasOwn(rawInput, 'baselineId') || Object.hasOwn(rawInput, 'baseline')
+    const baselineId = Object.hasOwn(rawInput, 'baselineId') ? rawInput.baselineId : rawInput.baseline
+    return runEvalStep(resolve(rawInput.archive), {
+      candidateId,
+      ...(hasBaselineKey && { baselineId }),
+      ...(rawInput.split !== undefined && { split: rawInput.split }),
+      ...(rawInput.tasks !== undefined && { tasks: rawInput.tasks }),
+      ...(rawInput.repeats !== undefined && { repeats: rawInput.repeats }),
+      ...(rawInput.mergePriorRuns !== undefined && { mergePriorRuns: rawInput.mergePriorRuns }),
+      ...(rawInput.calibration !== undefined && { calibration: rawInput.calibration })
+    }, {
+      tools: activeTools,
+      rawToolOpts
+    })
+  }
+
+  if (action === 'query') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    return queryLedger(resolve(rawInput.archive), {
+      view: rawInput.view,
+      candidateIds: rawInput.candidateIds,
+      taskIds: rawInput.taskIds,
+      baseContextHash: rawInput.baseContextHash,
+      comparability: rawInput.comparability,
+      status: rawInput.status,
+      split: rawInput.split
+    })
+  }
+
+  if (action === 'diff-candidates') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    return diffCandidates(resolve(rawInput.archive), {
+      candidateA: rawInput.candidateA,
+      candidateB: rawInput.candidateB,
+      baseContextHash: rawInput.baseContextHash ?? null
+    })
+  }
+
+  if (action === 'export') {
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const outDir = rawInput.outDir ?? rawInput.out
+    assertNonEmptyString(outDir, 'outDir (or --out)')
+    return exportCandidate(resolve(rawInput.archive), {
+      candidateId: rawInput.candidateId ?? rawInput.candidate ?? null,
+      outDir: resolve(outDir)
+    })
   }
 
   if (action === 'run') {
@@ -274,6 +474,87 @@ export function invoke(rawInput, { tools } = {}) {
   throw new Error(`Unsupported action: ${String(action)}`)
 }
 
+export async function invokeAsync(rawInput, { tools } = {}) {
+  // Transparent IPC proxy when invoked inside a sandboxed Research Agent session.
+  const controllerSocket = process.env.DSH_RSI_CONTROLLER_SOCKET
+  if (controllerSocket && !tools && rawInput?.action !== 'serve' && rawInput?.action !== 'agent-exec') {
+    const resp = await sendControllerRpc(controllerSocket, rawInput)
+    if (resp?.error) {
+      const err = new Error(resp.error.message ?? 'Controller RPC error')
+      if (resp.error.code) err.code = resp.error.code
+      throw err
+    }
+    return resp
+  }
+
+  const action = validateCommonRequest(rawInput)
+  if (action !== 'serve' && action !== 'agent-exec') {
+    return invoke(rawInput, { tools })
+  }
+
+  assertNonEmptyString(rawInput.archive, 'archive')
+  const archiveDir = resolve(rawInput.archive)
+  const { activeTools } = buildToolsAndOpts(rawInput, tools)
+  const handleAgentRequest = (sanitizedReq, agentCtx = {}) => invoke(sanitizedReq, {
+    tools: activeTools,
+    agentContext: {
+      isAgentChannel: true,
+      agentWorkspaceDir: agentCtx?.agentWorkspaceDir ?? null
+    }
+  })
+
+  if (action === 'serve') {
+    if (rawInput.stdio) {
+      await serveControllerStdio({
+        archiveDir,
+        handleRequest: handleAgentRequest
+      })
+      return null
+    }
+    const server = await startControllerServer({
+      archiveDir,
+      socketPath: rawInput.socket ? resolve(rawInput.socket) : null,
+      handleRequest: handleAgentRequest
+    })
+    console.log(JSON.stringify({
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'serve',
+      status: 'listening',
+      archive: archiveDir,
+      socketPath: server.socketPath
+    }))
+    await new Promise(resolveStop => {
+      const onSig = () => resolveStop()
+      process.once('SIGINT', onSig)
+      process.once('SIGTERM', onSig)
+    })
+    await server.close()
+    return null
+  }
+
+  if (action === 'agent-exec') {
+    if (rawInput.command === undefined) throw new Error('agent-exec requires "command"')
+    if (typeof rawInput.command !== 'string' && (!Array.isArray(rawInput.command) || rawInput.command.length === 0)) {
+      throw new Error('Invalid command: expected non-empty string or string array')
+    }
+    const ctx = getLedgerSandboxContext(archiveDir)
+    return runAgentInSandbox({
+      archiveDir,
+      workspaceDir: ctx.workspaceDir,
+      ephemeral: ctx.workspaceMode === 'ephemeral',
+      sandboxMode: rawInput.sandboxMode ?? ctx.sandboxMode,
+      maskedFiles: ctx.maskedFiles,
+      command: rawInput.command,
+      timeoutMs: rawInput.timeoutMs ?? 600000,
+      env: isPlainObject(rawInput.env) ? rawInput.env : {},
+      handleRequest: handleAgentRequest
+    })
+  }
+
+  throw new Error(`Unsupported action: ${String(action)}`)
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const req = parseArgs(process.argv.slice(2))
@@ -285,14 +566,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       console.log(pkg.version)
       process.exit(0)
     }
-    const out = invoke(req)
-    console.log(JSON.stringify(out, null, 2))
+    const out = await invokeAsync(req)
+    if (out !== null) {
+      console.log(JSON.stringify(out, null, 2))
+    }
     process.exit(0)
   } catch (err) {
     console.log(JSON.stringify({
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/orchestrator',
-      error: { message: err.message }
+      error: {
+        ...(err?.code && { code: err.code }),
+        message: err.message
+      }
     }))
     process.exit(1)
   }

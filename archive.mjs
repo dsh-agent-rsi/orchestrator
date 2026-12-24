@@ -36,8 +36,10 @@ export function saveArchiveState(archiveDir, state) {
 export function loadArchive(archiveDir) {
   const dir = resolve(archiveDir)
   const statePath = join(dir, 'state.json')
-  if (!existsSync(statePath)) throw new Error(`Archive state not found: ${statePath}`)
-  return { dir, state: readJson(statePath) }
+  if (existsSync(statePath)) return { dir, state: readJson(statePath) }
+  const publicStatePath = join(dir, 'public', 'state.json')
+  if (existsSync(publicStatePath)) return { dir, state: readJson(publicStatePath) }
+  throw new Error(`Archive state not found: ${statePath}`)
 }
 
 export function createArchive(archiveDir, { campaign, configHash, seedVariant, project, resume = false }) {
@@ -216,8 +218,12 @@ export function compareParetoPair(a, b) {
   return 'equal'
 }
 
+function isCanonicalEligible(cand) {
+  return (cand.status === 'seed' || cand.status === 'admitted') && cand.canonicalEligible !== false
+}
+
 export function computeParetoFrontier(candidates) {
-  const eligible = candidates.filter(c => c.status === 'seed' || c.status === 'admitted')
+  const eligible = candidates.filter(isCanonicalEligible)
   if (eligible.length === 0) return []
   const withMetrics = eligible.filter(c => c.metrics !== null)
   if (withMetrics.length === 0) return eligible.filter(c => c.status === 'seed').map(c => c.id)
@@ -256,7 +262,7 @@ function compareByRankDesc(a, b) {
 }
 
 export function selectBestCandidate(candidates) {
-  const eligible = candidates.filter(c => (c.status === 'seed' || c.status === 'admitted'))
+  const eligible = candidates.filter(isCanonicalEligible)
   if (eligible.length === 0) return null
   const withMetrics = eligible.filter(c => c.metrics !== null)
   const pool = withMetrics.length > 0 ? withMetrics : eligible
@@ -264,7 +270,7 @@ export function selectBestCandidate(candidates) {
 }
 
 export function selectParent(candidates, policy, { round = 0 } = {}) {
-  const eligible = candidates.filter(c => c.status === 'seed' || c.status === 'admitted')
+  const eligible = candidates.filter(isCanonicalEligible)
   if (eligible.length === 0) throw new Error('No eligible parent candidates available')
   if (eligible.length === 1) return eligible[0]
 
@@ -284,7 +290,12 @@ export function selectParent(candidates, policy, { round = 0 } = {}) {
   if (policy === 'explore_ucb') {
     const childCounts = new Map(eligible.map(c => [c.id, 0]))
     for (const c of candidates) {
-      if (c.parentId && childCounts.has(c.parentId)) childCounts.set(c.parentId, childCounts.get(c.parentId) + 1)
+      const parents = Array.isArray(c.parentIds)
+        ? c.parentIds
+        : (c.parentId ? [c.parentId] : [])
+      for (const pid of parents) {
+        if (childCounts.has(pid)) childCounts.set(pid, childCounts.get(pid) + 1)
+      }
     }
     const totalVisits = Math.max(1, [...childCounts.values()].reduce((s, n) => s + n, 0))
     const scored = eligible.map(c => {

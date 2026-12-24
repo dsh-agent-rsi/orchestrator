@@ -280,13 +280,58 @@ function summarizeCandidatesForProposer(state) {
   }))
 }
 
+function buildSearchTaskSummariesForProposer(archiveDir, state, searchTasks) {
+  const allowedIds = new Set((searchTasks ?? []).map(t => t.id))
+  const summaries = {}
+
+  const extractGroupPerTask = (agg, groupName, candId) => {
+    const perTask = agg?.groups?.[groupName]?.perTask
+    if (!Array.isArray(perTask)) return null
+    const rows = []
+    for (const pt of perTask) {
+      if (!pt || !allowedIds.has(pt.taskId)) continue
+      const candidateTaskRel = relative(archiveDir, taskDir(archiveDir, candId, pt.taskId)).replaceAll('\\', '/')
+      rows.push({
+        taskId: pt.taskId,
+        status: typeof pt.taskOutcome === 'string' ? pt.taskOutcome : (pt.taskOutcome?.status ?? null),
+        passRate: finiteOrNull(pt.binary?.passRate),
+        strictPassRate: finiteOrNull(pt.binary?.strictPassRate),
+        flaky: typeof pt.binary?.flaky === 'boolean' ? pt.binary.flaky : null,
+        score: finiteOrNull(pt.scores?.['verdict.score']?.mean),
+        failedEvaluators: Array.isArray(pt.failedEvaluators) ? pt.failedEvaluators : [],
+        taskArtifactDir: candidateTaskRel
+      })
+    }
+    return rows.length > 0 ? rows : null
+  }
+
+  for (const cand of state.candidates ?? []) {
+    if (!cand?.id || cand.id === 'seed') continue
+    const aggPath = join(candidateDir(archiveDir, cand.id), 'eval-aggregate.json')
+    if (!existsSync(aggPath)) continue
+    let agg
+    try {
+      agg = JSON.parse(readFileSync(aggPath, 'utf8'))
+    } catch {
+      continue
+    }
+    const candRows = extractGroupPerTask(agg, cand.id, cand.id)
+    if (candRows) summaries[cand.id] = candRows
+    if (!summaries.seed && cand.baselineId === 'seed') {
+      const seedRows = extractGroupPerTask(agg, 'baseline', cand.id)
+      if (seedRows) summaries.seed = seedRows
+    }
+  }
+  return summaries
+}
+
 function updateFrontierAndBest(state) {
   state.frontierIds = computeParetoFrontier(state.candidates)
   const best = selectBestCandidate(state.candidates)
   state.bestCandidateId = best ? best.id : null
 }
 
-function effectiveVariant(parent = {}, delta = {}) {
+export function effectiveVariant(parent = {}, delta = {}) {
   const merged = { ...(parent ?? {}), ...(delta ?? {}) }
   if (delta?.prompt !== undefined) delete merged.inject
   if (delta?.inject !== undefined) delete merged.prompt
@@ -437,7 +482,7 @@ function runTaskEvaluation({
   return { taskId: task.id, replayCompare, evalCompare }
 }
 
-function runPreflightStage({
+export function runPreflightStage({
   archiveDir,
   candDir,
   baseDir,
@@ -1140,6 +1185,18 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
 
   state.holdout = result
   saveArchiveState(dir, state)
+  const vaultLedgerPath = join(dir, 'vault', 'ledger.json')
+  if (existsSync(vaultLedgerPath)) {
+    try {
+      const ledger = JSON.parse(readFileSync(vaultLedgerPath, 'utf8'))
+      ledger.holdout = result
+      ledger.updatedAt = new Date().toISOString()
+      writeJsonAtomic(vaultLedgerPath, ledger)
+      writeJsonAtomic(join(dir, 'vault', 'holdout', targetId, 'verification.json'), result)
+    } catch {
+      // ignore if vault ledger is inaccessible
+    }
+  }
   writeTextAtomic(join(dir, 'summary.md'), renderArchiveSummaryMd(state))
   appendArchiveEvent(dir, {
     event: 'holdout_verified',
@@ -1317,7 +1374,8 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
         frontierIds: state.frontierIds,
         bestCandidateId: state.bestCandidateId,
         tasks: config.tasks.map(t => ({ id: t.id, sessionId: t.sessionId, targetMode: t.targetMode })),
-        history: summarizeCandidatesForProposer(state)
+        history: summarizeCandidatesForProposer(state),
+        searchTaskSummaries: buildSearchTaskSummariesForProposer(dir, state, config.tasks)
       }
       writeJsonAtomic(join(roundDir, 'proposer-input.json'), proposerInput)
 
