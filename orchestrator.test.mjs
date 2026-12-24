@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parse as parseYaml } from 'yaml'
 import {
   CANDIDATE_STAGES,
   PREFLIGHT_FORMATS,
@@ -29,7 +30,6 @@ import {
   queryLedger,
   registerCandidate,
   runCampaign,
-  runEvalJson,
   runEvalStep,
   runPreflightCheck,
   runProposer,
@@ -3422,7 +3422,284 @@ test('regression (0.3.2): blocks mixed at/turn across splits, verifies snapshots
   }
 })
 
-test('v0.4 P0.1 + P0.4: append-only ledger, A/A noise calibration, comparability guard, incremental multi-batch coalescing with real dsh-eval, multi-parent lineage, diff-candidates, query, and export', () => {
+const hasSiblingEval = existsSync(resolve(here, '..', 'eval', 'cli.mjs'))
+
+function makeHermeticEvalJson() {
+  const mean = vals => (vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null)
+  const sd = vals => {
+    if (vals.length < 2) return 0
+    const m = mean(vals)
+    return Math.sqrt(vals.reduce((s, v) => s + (v - m) ** 2, 0) / (vals.length - 1))
+  }
+  const numStats = vals => {
+    const finite = vals.filter(v => typeof v === 'number' && Number.isFinite(v))
+    if (finite.length === 0) return { mean: null, sd: null, mad: null, iqr: null, missing: vals.length }
+    const sorted = [...finite].sort((a, b) => a - b)
+    const mid = Math.floor(sorted.length / 2)
+    const med = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    const devs = sorted.map(v => Math.abs(v - med)).sort((a, b) => a - b)
+    const dm = Math.floor(devs.length / 2)
+    const mad = devs.length % 2 ? devs[dm] : (devs[dm - 1] + devs[dm]) / 2
+    const q1 = sorted[Math.floor((sorted.length - 1) * 0.25)]
+    const q3 = sorted[Math.floor((sorted.length - 1) * 0.75)]
+    return { mean: mean(finite), sd: sd(finite), mad, iqr: q3 - q1, missing: vals.length - finite.length }
+  }
+  const evalMetricCheck = (arm, ev) => {
+    const actual = ev.field.split('.').reduce((acc, k) => (acc == null ? undefined : acc[k]), arm)
+    let ok = true
+    if (Object.hasOwn(ev, 'equals')) ok = actual === ev.equals
+    else if (Object.hasOwn(ev, 'contains')) ok = typeof actual === 'string' && actual.includes(ev.contains)
+    return {
+      id: ev.id,
+      type: ev.type,
+      required: ev.required ?? true,
+      weight: ev.weight ?? 1,
+      verdict: { status: ok ? 'pass' : 'fail', score: ok ? 1 : 0, reason: ok ? 'matched' : `expected ${ev.field} mismatch` }
+    }
+  }
+  const combineVerdicts = rows => {
+    const failedRequired = rows.filter(r => r.required !== false && r.verdict?.status !== 'pass').map(r => r.id)
+    const requiredTotal = rows.filter(r => r.required !== false).length
+    const requiredPassed = requiredTotal - failedRequired.length
+    const status = failedRequired.length > 0 ? 'fail' : 'pass'
+    const score = mean(rows.map(r => r.verdict?.score ?? (r.verdict?.status === 'pass' ? 1 : 0))) ?? 0
+    return { status, score, requiredPassed, requiredTotal, failedRequired }
+  }
+  return req => {
+    if (req.action === 'compare') {
+      const spec = typeof req.spec === 'string' ? parseYaml(readFileSync(req.spec, 'utf8')) : req.spec
+      const evaluators = spec?.evaluators ?? []
+      const replayArms = req.result?.arms ?? []
+      const baselineName = replayArms.find(a => a.group === 'baseline')?.group ?? replayArms[0]?.group ?? null
+      const arms = replayArms.map(arm => {
+        const checks = evaluators.map(ev => evalMetricCheck(arm, ev))
+        const verdict = combineVerdicts(checks)
+        const resultModel = typeof arm.model === 'object' && arm.model !== null
+          ? (arm.model.model ?? null)
+          : (arm.model ?? null)
+        return {
+          name: arm.name,
+          group: arm.group ?? arm.name,
+          repeat: arm.repeat ?? 1,
+          resultId: arm.resultId ?? arm.id ?? null,
+          resultModel,
+          resources: {
+            steps: arm.steps ?? null,
+            usage: arm.usage ?? null,
+            tree: arm.tree ?? null,
+            subagents: arm.subagents ?? null,
+            durationMs: arm.durationMs ?? null
+          },
+          evaluators: checks,
+          verdict
+        }
+      })
+      const comparisons = arms
+        .filter(a => a.group !== baselineName)
+        .map(a => ({
+          name: a.name,
+          group: a.group,
+          repeat: a.repeat,
+          singleVerdict: a.verdict,
+          admissionVerdict: a.verdict,
+          pairwiseVerdict: null,
+          pairwise: []
+        }))
+      return {
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/eval',
+        action: 'compare',
+        baseline: baselineName,
+        arms,
+        comparisons
+      }
+    }
+    if (req.action === 'aggregate') {
+      const cfg = typeof req.config === 'string' ? parseYaml(readFileSync(req.config, 'utf8')) : (req.config ?? {})
+      const mergeBatches = cfg.merge_task_batches === true
+      const rawTasks = Array.isArray(req.result?.tasks)
+        ? req.result.tasks
+        : [{ ...req.result, taskId: req.result?.taskId ?? 'task-1' }]
+      const byTask = new Map()
+      for (const task of rawTasks) {
+        const tid = task.taskId
+        if (!byTask.has(tid)) byTask.set(tid, [])
+        else if (!mergeBatches) throw new Error(`Duplicate taskId "${tid}" in aggregate input`)
+        byTask.get(tid).push(task)
+      }
+      const groupNames = new Set()
+      let baseline = cfg.baseline ?? null
+      for (const task of rawTasks) {
+        if (!baseline && task.baseline) baseline = task.baseline
+        for (const a of (task.arms ?? [])) groupNames.add(a.group ?? a.name)
+      }
+      const groups = {}
+      for (const gName of groupNames) {
+        const perTask = []
+        let totalRuns = 0
+        let passRuns = 0
+        let failRuns = 0
+        let errorRuns = 0
+        const allScores = []
+        const allSteps = []
+        const allTreeSteps = []
+        const allOutTokens = []
+        const allTreeOutTokens = []
+        const allSubCount = []
+        for (const [taskId, batches] of byTask.entries()) {
+          const runs = batches.flatMap(b => {
+            const compByName = new Map((b.comparisons ?? []).map(c => [c.name, c]))
+            return (b.arms ?? [])
+              .filter(a => (a.group ?? a.name) === gName)
+              .map(a => {
+                const comp = gName !== baseline ? (compByName.get(a.name) ?? null) : null
+                const effVerdict = comp?.admissionVerdict ?? a.admissionVerdict ?? a.verdict ?? null
+                return { arm: a, comp, effStatus: effVerdict?.status ?? 'error', effScore: effVerdict?.score ?? 0 }
+              })
+          })
+          if (runs.length === 0) continue
+          const p = runs.filter(r => r.effStatus === 'pass').length
+          const f = runs.filter(r => r.effStatus === 'fail').length
+          const e = runs.filter(r => r.effStatus === 'error').length
+          const failedEvSet = new Set()
+          for (const { arm: a, comp } of runs) {
+            for (const ev of (a.evaluators ?? [])) {
+              if (ev.verdict?.status !== 'pass') failedEvSet.add(ev.id)
+            }
+            for (const pw of (comp?.pairwise ?? [])) {
+              if (pw.verdict?.status !== 'pass') failedEvSet.add(pw.id)
+            }
+          }
+          totalRuns += runs.length
+          passRuns += p
+          failRuns += f
+          errorRuns += e
+          const tScores = runs.map(r => r.effScore)
+          const tSteps = runs.map(({ arm: a }) => a.resources?.steps ?? a.steps)
+          const tTreeSteps = runs.map(({ arm: a }) => a.resources?.tree?.steps ?? a.tree?.steps ?? a.resources?.steps ?? a.steps)
+          const tOut = runs.map(({ arm: a }) => a.resources?.usage?.outputTokens ?? a.usage?.outputTokens)
+          const tTreeOut = runs.map(({ arm: a }) => a.resources?.tree?.usage?.outputTokens ?? a.tree?.usage?.outputTokens ?? a.resources?.usage?.outputTokens ?? a.usage?.outputTokens)
+          const tSub = runs.map(({ arm: a }) => a.resources?.subagents?.count ?? a.subagents?.count)
+          allScores.push(...tScores)
+          allSteps.push(...tSteps)
+          allTreeSteps.push(...tTreeSteps)
+          allOutTokens.push(...tOut)
+          allTreeOutTokens.push(...tTreeOut)
+          allSubCount.push(...tSub)
+          perTask.push({
+            taskId,
+            taskOutcome: e > 0 ? 'error' : (p === runs.length ? 'pass' : 'fail'),
+            binary: {
+              total: runs.length,
+              pass: p,
+              fail: f,
+              error: e,
+              inconclusive: 0,
+              skipped: 0,
+              passRate: p / runs.length,
+              strictPassRate: p / runs.length,
+              flaky: p > 0 && p < runs.length,
+              wilson95: { low: 0, high: 1 }
+            },
+            scores: { 'verdict.score': numStats(tScores) },
+            resources: {
+              steps: numStats(tSteps),
+              'tree.steps': numStats(tTreeSteps),
+              'usage.outputTokens': numStats(tOut),
+              'tree.usage.outputTokens': numStats(tTreeOut),
+              'subagents.count': numStats(tSub)
+            },
+            failedEvaluators: [...failedEvSet]
+          })
+        }
+        groups[gName] = {
+          name: gName,
+          taskCount: perTask.length,
+          repeatCount: totalRuns,
+          binary: {
+            total: totalRuns,
+            pass: passRuns,
+            fail: failRuns,
+            error: errorRuns,
+            inconclusive: 0,
+            skipped: 0,
+            passRate: totalRuns > 0 ? passRuns / totalRuns : null,
+            strictPassRate: totalRuns > 0 ? passRuns / totalRuns : null,
+            flaky: perTask.some(t => t.binary.flaky),
+            wilson95: { low: 0, high: 1 }
+          },
+          scores: { 'verdict.score': numStats(allScores) },
+          resources: {
+            steps: numStats(allSteps),
+            'tree.steps': numStats(allTreeSteps),
+            'usage.outputTokens': numStats(allOutTokens),
+            'tree.usage.outputTokens': numStats(allTreeOutTokens),
+            'subagents.count': numStats(allSubCount)
+          },
+          perTask
+        }
+      }
+      const comparisons = []
+      const baseGroup = baseline ? groups[baseline] : null
+      for (const gName of groupNames) {
+        if (gName === baseline) continue
+        const candGroup = groups[gName]
+        let bothPass = 0
+        let bFix = 0
+        let cReg = 0
+        let bothFail = 0
+        let pairedTasks = 0
+        const paired = []
+        if (baseGroup) {
+          for (const ct of candGroup.perTask) {
+            const bt = baseGroup.perTask.find(t => t.taskId === ct.taskId)
+            if (!bt) continue
+            pairedTasks++
+            const bp = bt.taskOutcome === 'pass'
+            const cp = ct.taskOutcome === 'pass'
+            if (bp && cp) bothPass++
+            else if (!bp && cp) bFix++
+            else if (bp && !cp) cReg++
+            else bothFail++
+            paired.push({ taskId: ct.taskId, baseline: bt.taskOutcome, candidate: ct.taskOutcome })
+          }
+        }
+        const cb = candGroup.binary
+        const status = cb.error > 0 ? 'error' : (cb.total > 0 && cb.pass === cb.total ? 'pass' : (cb.fail > 0 ? 'fail' : 'inconclusive'))
+        comparisons.push({
+          name: gName,
+          baseline,
+          verdict: { status, score: cb.passRate ?? 0, explain: `hermetic ${status}` },
+          gates: [],
+          regression: {
+            regressedCount: cReg,
+            nonPassFromPassCount: cReg,
+            fixedCount: bFix,
+            regressionRate: (bothPass + cReg) > 0 ? cReg / (bothPass + cReg) : null,
+            strictRegressionRate: (bothPass + cReg) > 0 ? cReg / (bothPass + cReg) : null,
+            completePairs: pairedTasks === candGroup.perTask.length
+          },
+          mcnemar: { bothPass, b: bFix, c: cReg, bothFail },
+          paired
+        })
+      }
+      return {
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/eval',
+        action: 'aggregate',
+        baseline,
+        taskCount: byTask.size,
+        taskPassRule: cfg.task_pass_rule ?? 'all',
+        verdict: { status: comparisons[0]?.verdict?.status ?? 'pass', score: groups[baseline]?.binary?.passRate ?? null },
+        groups,
+        comparisons
+      }
+    }
+    throw new Error(`Unsupported hermetic eval action: ${req.action}`)
+  }
+}
+
+test('v0.4 P0.1 + P0.4: append-only ledger, A/A noise calibration, comparability guard, incremental multi-batch coalescing, multi-parent lineage, diff-candidates, query, and export', () => {
   const dir = makeTempDir('dsh-orch-v04-ledger-')
   try {
     const specPath = join(dir, 'eval.yaml')
@@ -3469,6 +3746,7 @@ test('v0.4 P0.1 + P0.4: append-only ledger, A/A noise calibration, comparability
     assert.ok(existsSync(join(archiveDir, 'research-workspace', '.git')))
 
     let armSeq = 0
+    const hermeticEvalJson = makeHermeticEvalJson()
     const tools = {
       runReplayJson(req) {
         const arms = []
@@ -3522,7 +3800,7 @@ test('v0.4 P0.1 + P0.4: append-only ledger, A/A noise calibration, comparability
           arms
         }
       },
-      runEvalJson
+      runEvalJson: hermeticEvalJson
     }
 
     // 1. Native A/A noise calibration on seed across all 3 tasks x 3 repeats = 9 runs
@@ -3682,6 +3960,7 @@ test('v0.4 P0.5 + P0.6: workspace inherit lineage, 2-phase budget & 4-bucket hon
     execFileSync('git', ['commit', '-m', 'feat: add failure clustering tool'], { cwd: init1.workspaceDir })
     const committedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: init1.workspaceDir, encoding: 'utf8' }).trim()
 
+    const hermeticEvalJson = makeHermeticEvalJson()
     let seq = 0
     const tools = {
       runReplayJson(req) {
@@ -3713,7 +3992,7 @@ test('v0.4 P0.5 + P0.6: workspace inherit lineage, 2-phase budget & 4-bucket hon
         }
       },
       runEvalJson(req) {
-        const out = runEvalJson(req)
+        const out = hermeticEvalJson(req)
         if (req.action === 'compare') {
           out.judgeResources = {
             judgeCalls: 1,
@@ -4066,7 +4345,7 @@ test('v0.4 Mode 1 proposer loop includes searchTaskSummaries without leaking val
             steps: 1
           }))
         }),
-        runEvalJson,
+        runEvalJson: makeHermeticEvalJson(),
         runProposer,
         runReader() {}
       }
@@ -4124,6 +4403,7 @@ test('v0.4 ledger regressions: object rArm.model pricing, forked inspect without
     let failNextAggregate = false
     let seq = 0
 
+    const hermeticEvalJson = makeHermeticEvalJson()
     const mockTools = {
       runReplayJson(req) {
         return {
@@ -4169,7 +4449,7 @@ test('v0.4 ledger regressions: object rArm.model pricing, forked inspect without
           failNextAggregate = false
           throw new Error('simulated Phase 2 aggregate failure')
         }
-        const out = runEvalJson(req)
+        const out = hermeticEvalJson(req)
         // Inject a failed required pairwise verdict onto treatment arm pw-fail-1 while singleVerdict is pass
         if (req.action === 'compare' && Array.isArray(out.comparisons)) {
           for (const comp of out.comparisons) {
@@ -4211,7 +4491,9 @@ test('v0.4 ledger regressions: object rArm.model pricing, forked inspect without
     assert.equal(g2.bestCandidateId, 'gen2')
 
     // 3. Pairwise failure must mark public run.json as fail with failedEvaluators including pw-judge
-    runEvalStep(archiveDir, { candidateId: 'pw-fail', tasks: ['t1'] }, { tools: mockTools, useSandbox: false })
+    const pwStep = runEvalStep(archiveDir, { candidateId: 'pw-fail', tasks: ['t1'] }, { tools: mockTools, useSandbox: false })
+    assert.equal(pwStep.experiment.status, 'rejected')
+    assert.equal(pwStep.experiment.metrics.passRate, 0)
     const pwRuns = queryLedger(archiveDir, { view: 'runs', candidateIds: ['pw-fail'] }).runs
     assert.equal(pwRuns.length, 1)
     assert.equal(pwRuns[0].status, 'fail')
@@ -4253,4 +4535,87 @@ test('v0.4 ledger regressions: object rArm.model pricing, forked inspect without
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('integration (no dsh): v0.4 ledger multi-batch coalescing with real eval/cli.mjs', { skip: !hasSiblingEval }, () => {
+  const dir = makeTempDir('dsh-orch-v04-real-eval-')
+  try {
+    const specPath = join(dir, 'eval.yaml')
+    writeFileSync(specPath, [
+      'version: 1',
+      'evaluators:',
+      '  - id: exact-answer',
+      '    type: metric',
+      '    field: finalText',
+      '    equals: "Final: ANSWER_OK"'
+    ].join('\n') + '\n')
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'v04-real-eval-coalesce',
+      autonomous: true,
+      seedVariant: { system: 'Seed baseline.', model: 'deepseek-chat' },
+      tasks: [
+        { id: 't1', sessionId: 's1', turn: 1, spec: specPath },
+        { id: 't2', sessionId: 's2', turn: 1, spec: specPath }
+      ],
+      budget: { maxCandidates: 5, maxReplayCalls: 20 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'q.json') }
+    })
+    const archiveDir = join(dir, 'archive')
+    initLedger(cfg, { archiveDir })
+    registerCandidate(archiveDir, { name: 'cand-real-batch', variant: { system: 'Improved.' } })
+
+    const evalCli = resolve(here, '..', 'eval', 'cli.mjs')
+    const runEvalCli = req => {
+      const r = spawnSync(process.execPath, [evalCli, '--json'], {
+        input: JSON.stringify(req),
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024
+      })
+      assert.equal(r.status, 0, `eval/cli.mjs failed: ${r.stdout}\n${r.stderr}`)
+      return JSON.parse(r.stdout)
+    }
+
+    let seq = 0
+    const tools = {
+      runReplayJson(req) {
+        const arms = []
+        for (const v of req.variants) {
+          for (let r = 1; r <= req.repeats; r++) {
+            const pass = v.name === 'cand-real-batch'
+            arms.push({
+              name: `${v.name}-${r}`,
+              group: v.name,
+              repeat: r,
+              id: `b-${++seq}`,
+              status: 'completed',
+              finalText: pass ? 'Final: ANSWER_OK' : 'Final: WRONG',
+              steps: pass ? 2 : 4,
+              usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20, reasoningTokens: 0 },
+              tree: {
+                steps: pass ? 2 : 4,
+                usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20, reasoningTokens: 0 }
+              },
+              subagents: { count: 0, accountingComplete: true }
+            })
+          }
+        }
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: req.repeats, arms }
+      },
+      runEvalJson: runEvalCli
+    }
+
+    const batch1 = runEvalStep(archiveDir, { candidateId: 'cand-real-batch', repeats: 1 }, { tools })
+    assert.equal(batch1.experiment.metrics.totalRuns, 2)
+    const runSnapBefore = readFileSync(join(archiveDir, 'public', 'runs', 'run-000001', 'run.json'), 'utf8')
+
+    const batch2 = runEvalStep(archiveDir, { candidateId: 'cand-real-batch', repeats: 2, mergePriorRuns: true }, { tools })
+    assert.deepEqual(batch2.experiment.mergedExperimentIds, [batch1.experiment.id, batch2.experiment.id])
+    assert.equal(batch2.experiment.metrics.totalRuns, 6)
+    assert.equal(batch2.bestCandidateId, 'cand-real-batch')
+    assert.equal(readFileSync(join(archiveDir, 'public', 'runs', 'run-000001', 'run.json'), 'utf8'), runSnapBefore)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 
