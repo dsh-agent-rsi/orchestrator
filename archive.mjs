@@ -67,6 +67,7 @@ export function createArchive(archiveDir, { campaign, configHash, seedVariant, p
     configHash,
     status: 'running',
     stopReason: null,
+    budgetExhaustedDimension: null,
     round: 0,
     startedAt: now,
     updatedAt: now,
@@ -180,6 +181,55 @@ export function extractCandidateMetrics(aggregateResult, groupName) {
     treeSteps: treeMetric(res, 'tree.steps', 'steps'),
     treeOutputTokens: treeMetric(res, 'tree.usage.outputTokens', 'usage.outputTokens'),
     subagentCount: finiteOrNull(res['subagents.count']?.mean)
+  }
+}
+
+const DELTA_FIELDS = ['passRate', 'strictPassRate', 'score', 'treeSteps', 'treeOutputTokens']
+
+export function computePairedDelta(candidateMetrics, baselineMetrics) {
+  if (!candidateMetrics || typeof candidateMetrics !== 'object' || !baselineMetrics || typeof baselineMetrics !== 'object') {
+    return null
+  }
+  const delta = {}
+  for (const field of DELTA_FIELDS) {
+    const cVal = finiteOrNull(candidateMetrics[field])
+    const bVal = finiteOrNull(baselineMetrics[field])
+    if (cVal === null || bVal === null) {
+      delta[field] = null
+    } else {
+      const rounded = Number((cVal - bVal).toFixed(6))
+      delta[field] = Object.is(rounded, -0) ? 0 : rounded
+    }
+  }
+  return delta
+}
+
+function meanOrNull(values) {
+  if (values.length === 0) return null
+  const sum = values.reduce((acc, v) => acc + v, 0)
+  return Number((sum / values.length).toFixed(6))
+}
+
+export function summarizeSeedBaselines(candidates) {
+  const valid = (Array.isArray(candidates) ? candidates : []).filter(c =>
+    c &&
+    c.id !== 'seed' &&
+    c.baselineId === 'seed' &&
+    c.pairedBaselineMetrics &&
+    typeof c.pairedBaselineMetrics === 'object' &&
+    (finiteOrNull(c.pairedBaselineMetrics.errorCount) ?? 0) === 0
+  )
+  if (valid.length === 0) return null
+  const passRates = valid.map(c => finiteOrNull(c.pairedBaselineMetrics.passRate)).filter(v => v !== null)
+  const treeSteps = valid.map(c => finiteOrNull(c.pairedBaselineMetrics.treeSteps)).filter(v => v !== null)
+  const treeOutputTokens = valid.map(c => finiteOrNull(c.pairedBaselineMetrics.treeOutputTokens)).filter(v => v !== null)
+  return {
+    count: valid.length,
+    passRateMean: meanOrNull(passRates),
+    passRateMin: passRates.length > 0 ? Math.min(...passRates) : null,
+    passRateMax: passRates.length > 0 ? Math.max(...passRates) : null,
+    treeStepsMean: meanOrNull(treeSteps),
+    treeOutputTokensMean: meanOrNull(treeOutputTokens)
   }
 }
 
@@ -355,9 +405,32 @@ function fmtRate(value) {
   return typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : 'N/A'
 }
 
+function fmtSignedPp(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'N/A'
+  const pp = value * 100
+  const sign = pp > 0 ? '+' : ''
+  return `${sign}${pp.toFixed(1)}pp`
+}
+
 export function renderArchiveSummaryMd(state) {
   const frontierSet = new Set(state.frontierIds ?? [])
   const hasStages = state.candidates.some(c => c.stage !== undefined)
+  const hasPairedDeltas = state.candidates.some(c => c.pairedDelta || c.pairedBaselineMetrics)
+  const headerCols = [
+    'Candidate',
+    'Parent',
+    'Round',
+    'Status',
+    ...(hasStages ? ['Stage'] : []),
+    'Frontier',
+    'Pass Rate',
+    ...(hasPairedDeltas ? ['Paired Δ (vs Round Base)'] : []),
+    'Score',
+    'Tree Steps',
+    'Tree Output Tok',
+    'Subagents',
+    'Reason'
+  ]
   const lines = [
     `# RSI Campaign: ${state.campaign}`,
     '',
@@ -366,6 +439,9 @@ export function renderArchiveSummaryMd(state) {
     ...(state.project ? [`| project | ${fmtCell(state.project)} |`] : []),
     `| status | ${fmtCell(state.status)} |`,
     `| stopReason | ${fmtCell(state.stopReason ?? '—')} |`,
+    ...(state.stopReason === 'budget_exhausted' && state.budgetExhaustedDimension
+      ? [`| budgetExhaustedDimension | ${fmtCell(state.budgetExhaustedDimension)} |`]
+      : []),
     `| configHash | \`${fmtCell(state.configHash)}\` |`,
     `| bestCandidateId | ${fmtCell(state.bestCandidateId ?? '—')} |`,
     `| frontier | ${fmtCell((state.frontierIds ?? []).join(', ') || '—')} |`,
@@ -373,18 +449,46 @@ export function renderArchiveSummaryMd(state) {
     '',
     '## Leaderboard',
     '',
-    hasStages
-      ? '| Candidate | Parent | Round | Status | Stage | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |'
-      : '| Candidate | Parent | Round | Status | Frontier | Pass Rate | Score | Tree Steps | Tree Output Tok | Subagents | Reason |',
-    hasStages
-      ? '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
-      : '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+    `| ${headerCols.join(' | ')} |`,
+    `| ${headerCols.map(() => '---').join(' | ')} |`
   ]
   for (const c of state.candidates) {
     const m = c.metrics
-    const stageCell = hasStages ? ` ${fmtCell(c.stage ?? '—')} |` : ''
+    const pairedCell = hasPairedDeltas
+      ? (() => {
+          if (c.id === 'seed' || (!c.pairedDelta && !c.pairedBaselineMetrics)) return '—'
+          const deltaStr = fmtSignedPp(c.pairedDelta?.passRate)
+          const baseStr = fmtRate(c.pairedBaselineMetrics?.passRate)
+          return `${deltaStr} (vs ${baseStr})`
+        })()
+      : null
+    const row = [
+      fmtCell(c.id),
+      fmtCell(c.parentId ?? '—'),
+      fmtCell(c.round),
+      fmtCell(c.status),
+      ...(hasStages ? [fmtCell(c.stage ?? '—')] : []),
+      frontierSet.has(c.id) ? 'yes' : 'no',
+      fmtRate(m?.passRate),
+      ...(hasPairedDeltas ? [pairedCell] : []),
+      fmtCell(m?.score),
+      fmtCell(m?.treeSteps),
+      fmtCell(m?.treeOutputTokens),
+      fmtCell(m?.subagentCount),
+      fmtCell(c.reason ?? '—')
+    ]
+    lines.push(`| ${row.join(' | ')} |`)
+  }
+  const seedBaselineSummary = summarizeSeedBaselines(state.candidates)
+  if (seedBaselineSummary) {
+    const seedCand = state.candidates.find(c => c.id === 'seed')
+    const canonicalPass = fmtRate(seedCand?.metrics?.passRate)
+    const rangeStr = seedBaselineSummary.passRateMin !== null && seedBaselineSummary.passRateMax !== null
+      ? `${fmtRate(seedBaselineSummary.passRateMin)}–${fmtRate(seedBaselineSummary.passRateMax)}`
+      : 'N/A'
     lines.push(
-      `| ${fmtCell(c.id)} | ${fmtCell(c.parentId ?? '—')} | ${fmtCell(c.round)} | ${fmtCell(c.status)} |${stageCell} ${frontierSet.has(c.id) ? 'yes' : 'no'} | ${fmtRate(m?.passRate)} | ${fmtCell(m?.score)} | ${fmtCell(m?.treeSteps)} | ${fmtCell(m?.treeOutputTokens)} | ${fmtCell(m?.subagentCount)} | ${fmtCell(c.reason ?? '—')} |`
+      '',
+      `> Baseline note: leaderboard \`seed\` row shows the canonical first-valid baseline (${canonicalPass}); across ${seedBaselineSummary.count} paired seed round(s), pass rate averaged ${fmtRate(seedBaselineSummary.passRateMean)} (range ${rangeStr}), mean tree steps ${fmtCell(seedBaselineSummary.treeStepsMean)}, mean tree output tokens ${fmtCell(seedBaselineSummary.treeOutputTokensMean)}.`
     )
   }
   if (state.holdout && typeof state.holdout === 'object') {

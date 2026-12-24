@@ -446,6 +446,7 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
       configHash: state.configHash,
       status: state.status,
       stopReason: state.stopReason,
+      ...(state.budgetExhaustedDimension !== undefined && { budgetExhaustedDimension: state.budgetExhaustedDimension }),
       round: state.round,
       bestCandidateId: state.bestCandidateId,
       frontierIds: state.frontierIds,

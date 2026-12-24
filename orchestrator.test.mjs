@@ -23,6 +23,7 @@ import {
   extractCandidateMetrics,
   getLedgerSandboxContext,
   initLedger,
+  invoke,
   invokeAsync,
   loadCampaignConfig,
   loadHoldoutConfig,
@@ -5372,6 +5373,180 @@ test('v0.4 review round 2 regression: container requireIsolation, resume require
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('regression: budgetExhaustedDimension distinguishes maxCandidates vs maxReplayCalls and clears on resume', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-bdim-'))
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    writeFileSync(specPath, 'version: 1\n', 'utf8')
+    const baseCfg = {
+      version: 1,
+      campaign: 'bdim-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: specPath }],
+      candidates: [
+        { name: 'c1', variant: { system: 'one' } },
+        { name: 'c2', variant: { system: 'two' } }
+      ]
+    }
+    const makeTools = () => ({
+      runReplayJson: req => ({
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/replay',
+        action: 'compare',
+        parent: req.id,
+        arms: [{ name: 'baseline' }, { name: req.variants[1].name }]
+      }),
+      runEvalJson: req => {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: 't1',
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1, explain: 'ok' },
+            arms: [],
+            comparisons: [],
+            candName: req.result.arms[1].name
+          }
+        }
+        const candName = req.result.candName ?? 'c1'
+        return makeFakeAggregate(candName, { passRate: 1, basePassRate: 0.5 })
+      },
+      runReader: (_a, { out }) => (writeFileSync(out, 'ok'), out)
+    })
+
+    // 1. Exhaust maxCandidates first
+    const candArch = join(dir, 'cand-arch')
+    const candRes = runCampaign(
+      loadCampaignConfig({ ...baseCfg, budget: { maxCandidates: 1, maxReplayCalls: 10 } }),
+      { archiveDir: candArch, tools: makeTools() }
+    )
+    assert.equal(candRes.stopReason, 'budget_exhausted')
+    assert.equal(candRes.budgetExhaustedDimension, 'maxCandidates')
+    const candSummary = readFileSync(join(candArch, 'summary.md'), 'utf8')
+    assert.match(candSummary, /budgetExhaustedDimension \| maxCandidates/)
+    const candStatus = invoke({ action: 'status', archive: candArch })
+    assert.equal(candStatus.budgetExhaustedDimension, 'maxCandidates')
+
+    // Resume with raised maxCandidates clears budgetExhaustedDimension
+    const resumed = runCampaign(
+      loadCampaignConfig({ ...baseCfg, budget: { maxCandidates: 2, maxReplayCalls: 10 } }),
+      { archiveDir: candArch, resume: true, tools: makeTools() }
+    )
+    assert.equal(resumed.stopReason, 'completed')
+    assert.equal(resumed.budgetExhaustedDimension, null)
+
+    // 2. Exhaust maxReplayCalls
+    const replayArch = join(dir, 'replay-arch')
+    const replayRes = runCampaign(
+      loadCampaignConfig({ ...baseCfg, budget: { maxCandidates: 2, maxReplayCalls: 1 } }),
+      { archiveDir: replayArch, tools: makeTools() }
+    )
+    assert.equal(replayRes.stopReason, 'budget_exhausted')
+    assert.equal(replayRes.budgetExhaustedDimension, 'maxReplayCalls')
+    const replaySummary = readFileSync(join(replayArch, 'summary.md'), 'utf8')
+    assert.match(replaySummary, /budgetExhaustedDimension \| maxReplayCalls/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression: multi-round paired baseline/delta tracking preserves canonical first seed and sanitizes validation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-paired-'))
+  try {
+    const specPath = join(dir, 'spec.yaml')
+    writeFileSync(specPath, 'version: 1\n', 'utf8')
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'paired-test',
+      tasks: [{ id: 't1', sessionId: 's1', at: 1, spec: specPath }],
+      validation: {
+        tasks: [{ id: 'v1', sessionId: 'sv1', at: 1, spec: specPath }],
+        baselineMode: 'seed'
+      },
+      proposer: {
+        command: [process.execPath, '-e', 'console.log("{}")'],
+        maxProposalsPerRound: 1
+      },
+      budget: { maxRounds: 2, maxCandidates: 2, maxReplayCalls: 10 }
+    })
+    let roundCounter = 0
+    const tools = {
+      runProposer: input => {
+        if (input.round === 1) {
+          return { proposals: [{ name: 'cand-1', hypothesis: 'r1', variant: { system: 'r1' } }], stop: false }
+        }
+        // Confirm round 2 receives pairedBaselineMetrics and pairedDelta for cand-1 without leaking validation task IDs
+        const c1Hist = input.history.find(h => h.id === 'cand-1')
+        assert.equal(c1Hist.pairedBaselineMetrics.passRate, 0.5)
+        assert.equal(c1Hist.pairedDelta.passRate, 0.25)
+        assert.equal(JSON.stringify(c1Hist.validation).includes('v1'), false)
+        assert.equal(JSON.stringify(c1Hist.validation).includes('sv1'), false)
+        return { proposals: [{ name: 'cand-2', hypothesis: 'r2', variant: { system: 'r2' } }], stop: false }
+      },
+      runReplayJson: req => ({
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/replay',
+        action: 'compare',
+        parent: req.id,
+        arms: [{ name: 'baseline' }, { name: req.variants[1].name }]
+      }),
+      runEvalJson: req => {
+        if (req.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: req.result.parent === 'sv1' ? 'v1' : 't1',
+            isVal: req.result.parent === 'sv1',
+            candName: req.result.arms[1].name,
+            baseline: 'baseline',
+            verdict: { status: 'pass', score: 1, explain: 'secret-val-explain' },
+            arms: [],
+            comparisons: []
+          }
+        }
+        const candName = req.result.candName
+        const isVal = req.result.isVal
+        if (isVal) {
+          return makeFakeAggregate(candName, { passRate: 1, basePassRate: candName === 'cand-1' ? 0.5 : 0.75 })
+        }
+        roundCounter += 1
+        if (candName === 'cand-1') {
+          return makeFakeAggregate('cand-1', { passRate: 0.75, basePassRate: 0.5, treeSteps: 4, treeOutputTokens: 100 })
+        }
+        return makeFakeAggregate('cand-2', { passRate: 0.75, basePassRate: 0.75, treeSteps: 3, treeOutputTokens: 80 })
+      },
+      runReader: (_a, { out }) => (writeFileSync(out, 'ok'), out)
+    }
+
+    const arch = join(dir, 'arch')
+    const res = runCampaign(cfg, { archiveDir: arch, tools })
+    assert.equal(res.stopReason, 'completed')
+    assert.equal(roundCounter, 2)
+    const seed = res.candidates.find(c => c.id === 'seed')
+    const c1 = res.candidates.find(c => c.id === 'cand-1')
+    const c2 = res.candidates.find(c => c.id === 'cand-2')
+    assert.equal(seed.metrics.passRate, 0.5)
+    assert.equal(c1.pairedBaselineMetrics.passRate, 0.5)
+    assert.equal(c1.pairedDelta.passRate, 0.25)
+    assert.equal(c2.pairedBaselineMetrics.passRate, 0.75)
+    assert.equal(c2.pairedDelta.passRate, 0)
+    assert.equal(c2.validation.pairedBaselineMetrics.passRate, 0.75)
+    assert.equal(c2.validation.pairedDelta.passRate, 0.25)
+    assert.equal(JSON.stringify(c2.validation).includes('secret-val-explain'), false)
+
+    const summaryMd = readFileSync(join(arch, 'summary.md'), 'utf8')
+    assert.match(summaryMd, /Paired Δ \(vs Round Base\)/)
+    assert.match(summaryMd, /\+25\.0pp \(vs 50\.0%\)/)
+    assert.match(summaryMd, /0\.0pp \(vs 75\.0%\)/)
+    assert.match(summaryMd, /across 2 paired seed round\(s\), pass rate averaged 62\.5% \(range 50\.0%–75\.0%\)/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 
 
 

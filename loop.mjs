@@ -6,6 +6,7 @@ import {
   canaryWorktreesDir,
   candidateDir,
   compareParetoPair,
+  computePairedDelta,
   computeParetoFrontier,
   createArchive,
   extractCandidateMetrics,
@@ -277,6 +278,8 @@ function summarizeCandidatesForProposer(state) {
     hypothesis: c.hypothesis,
     variant: c.variant,
     metrics: c.metrics,
+    ...(c.pairedBaselineMetrics !== undefined && { pairedBaselineMetrics: c.pairedBaselineMetrics }),
+    ...(c.pairedDelta !== undefined && { pairedDelta: c.pairedDelta }),
     ...(c.stage !== undefined && { stage: c.stage }),
     ...(c.complexity !== undefined && { complexity: c.complexity }),
     ...(c.mutation !== undefined && { mutation: c.mutation }),
@@ -938,6 +941,10 @@ function evaluateCandidate({
       record.status = admission.status
       record.reason = admission.reason
       record.metrics = candMetrics
+      if (baseMetrics !== null) {
+        record.pairedBaselineMetrics = baseMetrics
+        record.pairedDelta = computePairedDelta(candMetrics, baseMetrics)
+      }
       record.aggregateVerdict = aggComp?.verdict ?? aggregateResult.verdict ?? null
       if (hasTieredGating) record.stage = 'full'
 
@@ -1016,22 +1023,29 @@ function evaluateCandidate({
           { seedMetrics: config.validation.baselineMode === 'seed' ? valBaseMetrics : null }
         )
         // Expose strictly sanitized aggregate numbers (no task IDs, sessionIds, or raw explain text).
+        const sanitizeValMetrics = m => m
+          ? {
+              passRate: m.passRate,
+              strictPassRate: m.strictPassRate,
+              score: m.score,
+              treeSteps: m.treeSteps,
+              treeOutputTokens: m.treeOutputTokens,
+              regressionRate: m.regressionRate,
+              strictRegressionRate: m.strictRegressionRate
+            }
+          : null
+        const valCandSanitized = sanitizeValMetrics(valCandMetrics)
+        const valBaseSanitized = sanitizeValMetrics(valBaseMetrics)
         record.validation = {
           status: valAdmission.status,
           baselineMode: config.validation.baselineMode,
           taskCount: config.validation.tasks.length,
           repeats: config.validation.repeats,
-          metrics: valCandMetrics
-            ? {
-              passRate: valCandMetrics.passRate,
-              strictPassRate: valCandMetrics.strictPassRate,
-              score: valCandMetrics.score,
-              treeSteps: valCandMetrics.treeSteps,
-              treeOutputTokens: valCandMetrics.treeOutputTokens,
-              regressionRate: valCandMetrics.regressionRate,
-              strictRegressionRate: valCandMetrics.strictRegressionRate
-            }
-            : null
+          metrics: valCandSanitized,
+          ...(valBaseSanitized !== null && {
+            pairedBaselineMetrics: valBaseSanitized,
+            pairedDelta: computePairedDelta(valCandSanitized, valBaseSanitized)
+          })
         }
         record.stage = 'validation'
         appendArchiveEvent(archiveDir, {
@@ -1284,6 +1298,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     }
     state.status = 'running'
     state.stopReason = null
+    state.budgetExhaustedDimension = null
     state.budgetUsed.consecutiveErrors = 0
     appendArchiveEvent(dir, { event: 'campaign_resumed', round: state.round })
   }
@@ -1326,14 +1341,17 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   const holdoutReserve = config.holdout ? config.holdout.tasks.length : 0
   const requiredReplayCalls = maxReplayCallsPerCandidate(config)
   let stopReason = 'completed'
+  let budgetExhaustedDimension = null
 
   const canRunAnother = () => {
     if (state.budgetUsed.candidates >= config.budget.maxCandidates) {
       stopReason = 'budget_exhausted'
+      budgetExhaustedDimension = 'maxCandidates'
       return false
     }
     if (state.budgetUsed.replayCalls + requiredReplayCalls + holdoutReserve > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
+      budgetExhaustedDimension = 'maxReplayCalls'
       return false
     }
     if (state.budgetUsed.consecutiveErrors >= config.budget.maxConsecutiveErrors) {
@@ -1349,10 +1367,12 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     const retryingError = state.candidates.some(c => c.id === spec.name && c.status === 'error')
     if (!retryingError && state.budgetUsed.candidates >= config.budget.maxCandidates) {
       stopReason = 'budget_exhausted'
+      budgetExhaustedDimension = 'maxCandidates'
       break
     }
     if (state.budgetUsed.replayCalls + requiredReplayCalls + holdoutReserve > config.budget.maxReplayCalls) {
       stopReason = 'budget_exhausted'
+      budgetExhaustedDimension = 'maxReplayCalls'
       break
     }
     if (state.budgetUsed.consecutiveErrors >= config.budget.maxConsecutiveErrors) {
@@ -1588,6 +1608,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
 
   state.status = (stopReason === 'consecutive_errors' || stopReason === 'eval_tampered' || stopReason === 'harness_tampered') ? 'error' : 'completed'
   state.stopReason = stopReason
+  state.budgetExhaustedDimension = stopReason === 'budget_exhausted' ? budgetExhaustedDimension : null
   state.finishedAt = new Date().toISOString()
   updateFrontierAndBest(state)
   saveArchiveState(dir, state)
@@ -1596,6 +1617,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     event: 'campaign_finished',
     status: state.status,
     stopReason: state.stopReason,
+    ...(state.budgetExhaustedDimension && { budgetExhaustedDimension: state.budgetExhaustedDimension }),
     bestCandidateId: state.bestCandidateId,
     frontierIds: state.frontierIds
   })
@@ -1607,6 +1629,7 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     configHash: state.configHash,
     status: state.status,
     stopReason: state.stopReason,
+    ...(state.budgetExhaustedDimension !== undefined && { budgetExhaustedDimension: state.budgetExhaustedDimension }),
     bestCandidateId: state.bestCandidateId,
     frontierIds: state.frontierIds,
     budgetUsed: state.budgetUsed,

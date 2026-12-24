@@ -3,6 +3,7 @@ export {
   ADMISSION_MODES,
   AGENT_ALLOWED_ACTIONS,
   BASELINE_MODES,
+  BUDGET_EXHAUSTED_DIMENSIONS,
   BUDGET_GUARANTEE_LEVELS,
   CANDIDATE_STAGES,
   CANDIDATE_STATUSES,
@@ -52,13 +53,15 @@ export {
 export { createDefaultTools, resolveToolBins, runEvalJson, runPreflightCheck, runProposer, runReader, runReplayJson } from './tools.mjs'
 export {
   compareParetoPair,
+  computePairedDelta,
   computeParetoFrontier,
   createArchive,
   extractCandidateMetrics,
   loadArchive,
   renderArchiveSummaryMd,
   selectBestCandidate,
-  selectParent
+  selectParent,
+  summarizeSeedBaselines
 } from './archive.mjs'
 export { DISCOVER_STRATEGIES, discoverProjectTargets, discoverTargets } from './discover.mjs'
 export { admitCandidate, effectiveVariant, runCampaign, runPreflightStage } from './loop.mjs'

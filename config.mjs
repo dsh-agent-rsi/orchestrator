@@ -29,6 +29,7 @@ export const CANDIDATE_STAGES = Object.freeze(['mutation', 'preflight', 'canary'
 export const PREFLIGHT_WHEN = Object.freeze(['always', 'has_patch'])
 export const PREFLIGHT_FORMATS = Object.freeze(['exit_code', 'json'])
 export const STOP_REASONS = Object.freeze(['completed', 'budget_exhausted', 'converged', 'consecutive_errors', 'no_proposals', 'eval_tampered', 'harness_tampered'])
+export const BUDGET_EXHAUSTED_DIMENSIONS = Object.freeze(['maxCandidates', 'maxReplayCalls'])
 export const REPORT_FORMATS = Object.freeze(['html', 'md'])
 export const WORKSPACE_MODES = Object.freeze(['persistent', 'ephemeral', 'inherit'])
 export const SANDBOX_MODES = Object.freeze(['auto', 'bwrap', 'container', 'unsafe_local'])
