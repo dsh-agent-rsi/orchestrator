@@ -38,6 +38,7 @@ export const EXPERIMENT_SPLITS = Object.freeze(['search', 'validation'])
 export const EXECUTION_MODES = Object.freeze(['checkpoint_fork', 'fresh_episode'])
 export const COMPARABILITY_LEVELS = Object.freeze(['canonical_full', 'subset_paired', 'insufficient_evidence', 'incomparable'])
 export const QUERY_VIEWS = Object.freeze(['overview', 'candidates', 'experiments', 'runs', 'tasks_matrix', 'budget'])
+export const DIFF_SCOPES = Object.freeze(['both', 'contemporaneous', 'historical'])
 export const COST_COVERAGES = Object.freeze(['measured', 'estimated', 'untracked', 'none'])
 export const MODEL_CONSISTENCY_STATUSES = Object.freeze(['matched', 'mismatch', 'unobserved'])
 export const BUDGET_GUARANTEE_LEVELS = Object.freeze([
@@ -96,7 +97,8 @@ const TOP_KEYS = new Set([
   'budget',
   'pricing',
   'workspace',
-  'sandbox'
+  'sandbox',
+  'verificationPlan'
 ])
 const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'maxSteps', 'maxTreeSteps', 'account', 'targetMode'])
 const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'parentIds', 'variant'])
@@ -135,7 +137,7 @@ const MUTATION_KEYS = new Set([
 const PREFLIGHT_KEYS = new Set(['checks', 'failFast'])
 const PREFLIGHT_CHECK_KEYS = new Set(['name', 'command', 'cwd', 'timeoutMs', 'env', 'when', 'format'])
 const CANARY_KEYS = new Set(['tasks', 'repeats', 'admission', 'aggregateConfig'])
-const VALIDATION_KEYS = new Set(['tasks', 'repeats', 'baselineMode', 'admission', 'aggregateConfig'])
+const VALIDATION_KEYS = new Set(['tasks', 'repeats', 'baselineMode', 'admission', 'aggregateConfig', 'requireProjectScope'])
 const HOLDOUT_KEYS = new Set(['version', 'project', 'tasks', 'repeats', 'admission', 'aggregateConfig'])
 const REPORTS_KEYS = new Set(['enabled', 'formats'])
 const BUDGET_KEYS = new Set([
@@ -146,8 +148,21 @@ const BUDGET_KEYS = new Set([
   'maxCostUsd',
   'maxTotalTokens',
   'maxValidationCalls',
+  'verification',
   'untrackedSources'
 ])
+const VERIFICATION_BUDGET_KEYS = new Set(['mode', 'maxHoldoutAttempts', 'maxReplayCalls', 'maxTotalTokens', 'maxCostUsd'])
+export const VERIFICATION_BUDGET_MODES = Object.freeze(['within_total', 'additional'])
+const VERIFICATION_PLAN_KEYS = new Set([
+  'targetRule',
+  'candidateId',
+  'holdoutDatasetHash',
+  'repeats',
+  'maxPlannedChecks',
+  'requireSearchAdmitted',
+  'requireValidationAdmitted'
+])
+export const VERIFICATION_TARGET_RULES = Object.freeze(['best_admitted', 'explicit_candidate'])
 const WORKSPACE_KEYS = new Set(['mode', 'dir', 'inheritFrom'])
 const SANDBOX_KEYS = new Set(['mode', 'requireIsolation', 'quotaRegistryPath', 'containerImage'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
@@ -563,6 +578,77 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   const maxValidationCalls = rawBudget.maxValidationCalls !== undefined
     ? assertNonNegativeInt(rawBudget.maxValidationCalls, 'budget.maxValidationCalls', { max: 1000 })
     : undefined
+  let verification
+  if (rawBudget.verification !== undefined && rawBudget.verification !== null) {
+    if (!isPlainObject(rawBudget.verification)) throw new Error('Invalid budget.verification: expected object')
+    checkAllowedKeys(rawBudget.verification, VERIFICATION_BUDGET_KEYS, 'budget.verification')
+    const vMode = rawBudget.verification.mode !== undefined
+      ? assertEnum(rawBudget.verification.mode, VERIFICATION_BUDGET_MODES, 'budget.verification.mode')
+      : 'within_total'
+    const vMaxReplayCalls = rawBudget.verification.maxReplayCalls !== undefined
+      ? assertPositiveInt(rawBudget.verification.maxReplayCalls, 'budget.verification.maxReplayCalls')
+      : undefined
+    if (vMode === 'additional' && vMaxReplayCalls === undefined) {
+      throw new Error('Invalid budget.verification: mode "additional" requires explicit maxReplayCalls')
+    }
+    const vMaxHoldoutAttempts = rawBudget.verification.maxHoldoutAttempts !== undefined
+      ? assertPositiveInt(rawBudget.verification.maxHoldoutAttempts, 'budget.verification.maxHoldoutAttempts')
+      : undefined
+    const vMaxTotalTokens = rawBudget.verification.maxTotalTokens !== undefined
+      ? assertPositiveInt(rawBudget.verification.maxTotalTokens, 'budget.verification.maxTotalTokens')
+      : undefined
+    let vMaxCostUsd
+    if (rawBudget.verification.maxCostUsd !== undefined) {
+      if (typeof rawBudget.verification.maxCostUsd !== 'number' || !Number.isFinite(rawBudget.verification.maxCostUsd) || rawBudget.verification.maxCostUsd <= 0) {
+        throw new Error('Invalid budget.verification.maxCostUsd: expected positive finite number')
+      }
+      vMaxCostUsd = rawBudget.verification.maxCostUsd
+    }
+    verification = {
+      mode: vMode,
+      ...(vMaxHoldoutAttempts !== undefined && { maxHoldoutAttempts: vMaxHoldoutAttempts }),
+      ...(vMaxReplayCalls !== undefined && { maxReplayCalls: vMaxReplayCalls }),
+      ...(vMaxTotalTokens !== undefined && { maxTotalTokens: vMaxTotalTokens }),
+      ...(vMaxCostUsd !== undefined && { maxCostUsd: vMaxCostUsd })
+    }
+  }
+  let verificationPlan
+  if (raw.verificationPlan !== undefined && raw.verificationPlan !== null) {
+    if (!isPlainObject(raw.verificationPlan)) throw new Error('Invalid verificationPlan: expected object')
+    checkAllowedKeys(raw.verificationPlan, VERIFICATION_PLAN_KEYS, 'verificationPlan')
+    const targetRule = raw.verificationPlan.targetRule !== undefined
+      ? assertEnum(raw.verificationPlan.targetRule, VERIFICATION_TARGET_RULES, 'verificationPlan.targetRule')
+      : 'best_admitted'
+    const vpCandidateId = raw.verificationPlan.candidateId !== undefined
+      ? assertNonEmptyString(raw.verificationPlan.candidateId, 'verificationPlan.candidateId')
+      : undefined
+    if (targetRule === 'explicit_candidate' && !vpCandidateId) {
+      throw new Error('Invalid verificationPlan: targetRule "explicit_candidate" requires candidateId')
+    }
+    const vpHoldoutDatasetHash = raw.verificationPlan.holdoutDatasetHash !== undefined
+      ? assertNonEmptyString(raw.verificationPlan.holdoutDatasetHash, 'verificationPlan.holdoutDatasetHash')
+      : undefined
+    const vpRepeats = raw.verificationPlan.repeats !== undefined
+      ? assertPositiveInt(raw.verificationPlan.repeats, 'verificationPlan.repeats', { min: 1, max: 20 })
+      : undefined
+    const vpMaxPlannedChecks = raw.verificationPlan.maxPlannedChecks !== undefined
+      ? assertPositiveInt(raw.verificationPlan.maxPlannedChecks, 'verificationPlan.maxPlannedChecks', { min: 1, max: 100 })
+      : 1
+    for (const bf of ['requireSearchAdmitted', 'requireValidationAdmitted']) {
+      if (raw.verificationPlan[bf] !== undefined && typeof raw.verificationPlan[bf] !== 'boolean') {
+        throw new Error(`Invalid verificationPlan.${bf}: expected boolean`)
+      }
+    }
+    verificationPlan = {
+      targetRule,
+      ...(vpCandidateId !== undefined && { candidateId: vpCandidateId }),
+      ...(vpHoldoutDatasetHash !== undefined && { holdoutDatasetHash: vpHoldoutDatasetHash }),
+      ...(vpRepeats !== undefined && { repeats: vpRepeats }),
+      maxPlannedChecks: vpMaxPlannedChecks,
+      ...(raw.verificationPlan.requireSearchAdmitted !== undefined && { requireSearchAdmitted: raw.verificationPlan.requireSearchAdmitted }),
+      ...(raw.verificationPlan.requireValidationAdmitted !== undefined && { requireValidationAdmitted: raw.verificationPlan.requireValidationAdmitted })
+    }
+  }
   let untrackedSources
   if (rawBudget.untrackedSources !== undefined) {
     if (!Array.isArray(rawBudget.untrackedSources)) {
@@ -578,6 +664,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     ...(maxCostUsd !== undefined && { maxCostUsd }),
     ...(maxTotalTokens !== undefined && { maxTotalTokens }),
     ...(maxValidationCalls !== undefined && { maxValidationCalls }),
+    ...(verification !== undefined && { verification }),
     ...(untrackedSources !== undefined && { untrackedSources })
   }
 
@@ -603,6 +690,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     ...(pricing !== undefined && { pricing }),
     ...(workspace !== undefined && { workspace }),
     ...(sandbox !== undefined && { sandbox }),
+    ...(verificationPlan !== undefined && { verificationPlan }),
     reports,
     budget
   }
@@ -616,6 +704,7 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     pricing: _pricing,
     workspace: _workspace,
     sandbox: _sandbox,
+    verificationPlan: _verificationPlan,
     ...hashableConfig
   } = config
   return {
@@ -808,12 +897,19 @@ function validateValidation(rawValidation, { tasks, repeats, baseDir, project })
     }
   }
   const aggregateConfig = validateAggregateConfigField(rawValidation.aggregateConfig, baseDir, 'validation.aggregateConfig')
+  if (rawValidation.requireProjectScope !== undefined && typeof rawValidation.requireProjectScope !== 'boolean') {
+    throw new Error('Invalid validation.requireProjectScope: expected boolean')
+  }
+  if (rawValidation.requireProjectScope === true && (typeof project !== 'string' || !project.trim())) {
+    throw new Error('Invalid validation.requireProjectScope: requires an explicit top-level "project" ID for cross-campaign quota protection')
+  }
   return {
     tasks: valTasks,
     repeats: valRepeats,
     baselineMode,
     admission,
-    aggregateConfig
+    aggregateConfig,
+    ...(rawValidation.requireProjectScope !== undefined && { requireProjectScope: rawValidation.requireProjectScope })
   }
 }
 

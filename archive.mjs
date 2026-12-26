@@ -154,6 +154,9 @@ export function extractCandidateMetrics(aggregateResult, groupName) {
     }
     if (bFix !== null) fixedCount = bFix
   }
+  const sb = group.singleBinary ?? null
+  const tb = group.taskBinary ?? null
+  const tm = group.taskMean ?? null
   return {
     taskCount: finiteOrNull(group.taskCount),
     repeatCount: finiteOrNull(group.repeatCount),
@@ -166,9 +169,16 @@ export function extractCandidateMetrics(aggregateResult, groupName) {
     inconclusiveRate,
     passRate: finiteOrNull(b.passRate),
     strictPassRate: finiteOrNull(b.strictPassRate),
+    singlePassRate: finiteOrNull(sb?.passRate),
     flaky: typeof b.flaky === 'boolean' ? b.flaky : null,
     wilson95Low: finiteOrNull(b.wilson95?.low),
     wilson95High: finiteOrNull(b.wilson95?.high),
+    taskPassRate: finiteOrNull(tb?.passRate),
+    taskStrictPassRate: finiteOrNull(tb?.strictPassRate),
+    taskWilson95Low: finiteOrNull(tb?.wilson95?.low),
+    taskWilson95High: finiteOrNull(tb?.wilson95?.high),
+    equalWeightedTaskPassRate: finiteOrNull(tm?.equalWeightedPassRate),
+    equalWeightedTaskPassRateSe: finiteOrNull(tm?.passRateDispersion?.se),
     regressionRate,
     strictRegressionRate,
     regressedCount,
@@ -597,17 +607,48 @@ export function renderArchiveSummaryMd(state, { archiveDir = null, outPath = nul
       `> Baseline note: leaderboard \`seed\` row shows the canonical first-valid baseline (${canonicalPass}); across ${seedBaselineSummary.count} paired seed round(s), pass rate averaged ${fmtRate(seedBaselineSummary.passRateMean)} (range ${rangeStr}), mean tree steps ${fmtCell(seedBaselineSummary.treeStepsMean)}, mean tree output tokens ${fmtCell(seedBaselineSummary.treeOutputTokensMean)}.`
     )
   }
+  const bypassedCands = state.candidates.filter(c => c.admissionDecision?.nonBlockingEvalFailure)
+  if (bypassedCands.length > 0) {
+    const details = bypassedCands
+      .map(c => `\`${fmtCell(c.id)}\` ([${(c.admissionDecision.bypassedEvalGates ?? []).join(', ')}])`)
+      .join(', ')
+    lines.push(
+      '',
+      `> Admission note: \`requireAggregatePass\` is \`false\` — required Eval gate(s) did not block admission for ${details}.`
+    )
+  }
   if (state.holdout && typeof state.holdout === 'object') {
     const h = state.holdout
     const hm = h.metrics ?? {}
+    const attemptLabel = h.attemptNumber !== undefined
+      ? `#${h.attemptNumber}${h.totalArchiveHoldoutAttempts ? `/${h.totalArchiveHoldoutAttempts}` : ''}`
+      : '—'
+    const eligLabel = h.verificationEligibility ?? 'unknown'
     lines.push(
       '',
       '## Holdout Verification',
       '',
-      '| Candidate | Status | Baseline | Pass Rate | Strict Rate | Regression | Reason |',
-      '| --- | --- | --- | --- | --- | --- | --- |',
-      `| ${fmtCell(h.candidateId)} | ${fmtCell(h.status)} | ${fmtCell(h.baselineId ?? 'seed (fresh)')} | ${fmtRate(hm.passRate)} | ${fmtRate(hm.strictPassRate)} | ${fmtRate(hm.regressionRate)} | ${fmtCell(h.reason ?? '—')} |`
+      '| Candidate | Status | Attempt | Eligibility | Baseline | Pass Rate | Strict Rate | Regression | Reason |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      `| ${fmtCell(h.candidateId)} | ${fmtCell(h.status)} | ${fmtCell(attemptLabel)} | ${fmtCell(eligLabel)} | ${fmtCell(h.baselineId ?? 'seed (fresh)')} | ${fmtRate(hm.passRate)} | ${fmtRate(hm.strictPassRate)} | ${fmtRate(hm.regressionRate)} | ${fmtCell(h.reason ?? '—')} |`
     )
+    if (h.firstAttempt?.unknownLegacyArchive) {
+      lines.push(
+        '',
+        `> Holdout history note: archive predates attempt tracking; prior first-attempt outcome is **unknown** (legacy snapshot status: \`${fmtCell(h.firstAttempt.legacySnapshotStatus ?? 'unknown')}\`).`
+      )
+    } else if ((h.totalArchiveHoldoutAttempts ?? 0) > 1 && h.firstAttempt) {
+      lines.push(
+        '',
+        `> Holdout history note: first recorded attempt was \`${fmtCell(h.firstAttempt.attemptId)}\` (\`${fmtCell(h.firstAttempt.candidateId)}\` → \`${fmtCell(h.firstAttempt.status)}\`); see \`${fmtCell(h.historyIndexPath ?? 'holdout/attempts/index.json')}\` for all ${h.totalArchiveHoldoutAttempts} attempt(s).`
+      )
+    }
+    if (h.admissionDecision?.nonBlockingEvalFailure) {
+      lines.push(
+        '',
+        `> Admission note: \`requireAggregatePass\` is \`false\` — required Eval gate(s) [${(h.admissionDecision.bypassedEvalGates ?? []).join(', ')}] did not block admission.`
+      )
+    }
   }
   const withReports = state.candidates.filter(c => c.reports && Object.keys(c.reports).length > 0)
   if (withReports.length > 0) {

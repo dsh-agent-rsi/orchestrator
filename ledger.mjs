@@ -2,19 +2,14 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
-  closeSync,
   cpSync,
   existsSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
-  unlinkSync,
-  writeSync
+  statSync
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import {
@@ -30,6 +25,7 @@ import {
 } from './archive.mjs'
 import {
   COMPARABILITY_LEVELS,
+  DIFF_SCOPES,
   EXPERIMENT_SPLITS,
   QUERY_VIEWS,
   USAGE_TOKEN_FIELDS,
@@ -46,6 +42,7 @@ import {
 } from './config.mjs'
 import {
   buildEvalFreezeManifest,
+  computeHoldoutDatasetHash,
   computeHoldoutHash,
   diffCandidateSnapshots,
   evaluateMutationBudget,
@@ -53,17 +50,18 @@ import {
   verifyEvalFreeze,
   verifyHarnessSnapshot
 } from './harness.mjs'
-import { admitCandidate, effectiveVariant, runPreflightStage, verifyHoldout as verifyHoldoutLoop } from './loop.mjs'
+import { admitCandidate, effectiveVariant, runPreflightStage, sanitizeEvalVerdictForPublic, verifyHoldout as verifyHoldoutLoop } from './loop.mjs'
+import {
+  classifyHoldoutEligibility,
+  consumeOneValidationCall,
+  defaultQuotaRegistryPath,
+  finalizeHoldoutDatasetAttempt,
+  loadOrInitValidationQuota,
+  recordHoldoutDatasetAttemptStart,
+  withFileLock
+} from './quota.mjs'
 import { createSandboxedReplayInvoke, detectSandboxBackend } from './sandbox.mjs'
 import { runEvalJson } from './tools.mjs'
-
-const LOCK_TIMEOUT_MS = 30000
-const LOCK_STALE_MS = 10 * 60 * 1000
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
-
-function sleepSync(ms) {
-  Atomics.wait(SLEEP_BUF, 0, 0, ms)
-}
 
 function sha256Hex(input) {
   return createHash('sha256').update(input).digest('hex')
@@ -84,192 +82,9 @@ function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return err?.code !== 'ESRCH'
-  }
-}
-
-function withFileLock(lockPath, fn) {
-  mkdirSync(dirname(lockPath), { recursive: true })
-  const deadline = Date.now() + LOCK_TIMEOUT_MS
-  let fd = null
-
-  while (fd === null) {
-    try {
-      fd = openSync(lockPath, 'wx', 0o600)
-      const payload = JSON.stringify({ pid: process.pid, ts: Date.now() })
-      writeSync(fd, payload)
-      closeSync(fd)
-      fd = -1
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err
-      try {
-        const info = JSON.parse(readFileSync(lockPath, 'utf8'))
-        const stale = (Date.now() - (info?.ts ?? 0) > LOCK_STALE_MS) || (info?.pid && !isPidAlive(info.pid))
-        if (stale) {
-          try { unlinkSync(lockPath) } catch { /* race ok */ }
-          continue
-        }
-      } catch {
-        // Partially written or 0-byte corrupted lock: clean up if older than 5s so crashed writers never deadlock.
-        try {
-          const st = statSync(lockPath)
-          if (Date.now() - st.mtimeMs > 5000) {
-            try { unlinkSync(lockPath) } catch { /* race ok */ }
-            continue
-          }
-        } catch {
-          continue
-        }
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock: ${lockPath}`)
-      }
-      sleepSync(20)
-    }
-  }
-
-  try {
-    return fn()
-  } finally {
-    try { unlinkSync(lockPath) } catch { /* ignore */ }
-  }
-}
-
 function withLedgerLock(archiveDir, fn) {
   const vaultDir = join(resolve(archiveDir), 'vault')
   return withFileLock(join(vaultDir, '.ledger.lock'), fn)
-}
-
-function defaultQuotaRegistryPath() {
-  if (process.env.DSH_RSI_QUOTA_REGISTRY) return resolve(process.env.DSH_RSI_QUOTA_REGISTRY)
-  const dshHome = process.env.DSH_HOME ? resolve(process.env.DSH_HOME) : join(homedir(), '.dsh')
-  return join(dshHome, 'rsi-quota-registry.json')
-}
-
-function computeValidationDatasetHash(validationCfg) {
-  if (!validationCfg || !Array.isArray(validationCfg.tasks)) return null
-  const normalized = validationCfg.tasks
-    .map(t => ({
-      id: t.id,
-      sessionId: t.sessionId,
-      at: t.at ?? null,
-      turn: t.turn ?? null,
-      targetMode: t.targetMode ?? 'root',
-      specSha256: sha256FileIfExists(t.spec)
-    }))
-    .sort((a, b) => a.id.localeCompare(b.id))
-  return `sha256:${hashObject(normalized)}`
-}
-
-function loadOrInitValidationQuota({
-  quotaRegistryPath,
-  projectKey,
-  validationCfg,
-  configuredMaxCalls = 5,
-  resetValidationQuota = false
-}) {
-  if (!validationCfg) return null
-  const validationDatasetHash = computeValidationDatasetHash(validationCfg)
-  const quotaKey = sha256Hex(`${projectKey}:${validationDatasetHash}`)
-  const absRegPath = resolve(quotaRegistryPath)
-  mkdirSync(dirname(absRegPath), { recursive: true })
-
-  return withFileLock(`${absRegPath}.lock`, () => {
-    let registry = { schemaVersion: 1, quotas: {} }
-    if (existsSync(absRegPath)) {
-      try {
-        const parsed = readJson(absRegPath)
-        if (isPlainObject(parsed) && isPlainObject(parsed.quotas)) registry = parsed
-      } catch {
-        throw new Error(`Corrupted validation quota registry at ${absRegPath}`)
-      }
-    }
-
-    const now = new Date().toISOString()
-    const existing = registry.quotas[quotaKey]
-    let maxCalls = configuredMaxCalls
-    let usedCalls = 0
-    if (isPlainObject(existing) && !resetValidationQuota) {
-      usedCalls = Number.isSafeInteger(existing.usedCalls) && existing.usedCalls >= 0 ? existing.usedCalls : 0
-      const prevMax = Number.isSafeInteger(existing.maxCalls) && existing.maxCalls >= 0 ? existing.maxCalls : configuredMaxCalls
-      // Never allow recreating a campaign for the same dataset to silently inflate or reset quota.
-      maxCalls = Math.min(prevMax, configuredMaxCalls)
-    }
-
-    registry.quotas[quotaKey] = {
-      quotaKey,
-      projectKey,
-      validationDatasetHash,
-      maxCalls,
-      usedCalls,
-      updatedAt: now
-    }
-    writeJsonAtomic(absRegPath, registry)
-    if (process.platform !== 'win32' && existsSync(absRegPath)) {
-      try { chmodSync(absRegPath, 0o600) } catch { /* ignore */ }
-    }
-
-    return {
-      quotaKey,
-      projectKey,
-      validationDatasetHash,
-      quotaRegistryPath: absRegPath,
-      maxCalls,
-      usedCalls,
-      remainingCalls: Math.max(0, maxCalls - usedCalls)
-    }
-  })
-}
-
-function consumeOneValidationCall(quotaInfo) {
-  if (!quotaInfo) throw new Error('Validation split is not configured for this campaign')
-  const absRegPath = resolve(quotaInfo.quotaRegistryPath)
-  return withFileLock(`${absRegPath}.lock`, () => {
-    let registry = { schemaVersion: 1, quotas: {} }
-    if (existsSync(absRegPath)) {
-      registry = readJson(absRegPath)
-    }
-    const entry = registry.quotas?.[quotaInfo.quotaKey] ?? {
-      quotaKey: quotaInfo.quotaKey,
-      projectKey: quotaInfo.projectKey,
-      validationDatasetHash: quotaInfo.validationDatasetHash,
-      maxCalls: quotaInfo.maxCalls,
-      usedCalls: quotaInfo.usedCalls
-    }
-    const used = Math.max(entry.usedCalls ?? 0, quotaInfo.usedCalls ?? 0)
-    const max = Math.min(entry.maxCalls ?? quotaInfo.maxCalls, quotaInfo.maxCalls)
-    if (used + 1 > max) {
-      const err = new Error(
-        `Validation quota exhausted for (${quotaInfo.projectKey}, ${quotaInfo.validationDatasetHash}): used ${used}/${max} calls`
-      )
-      err.code = 'VALIDATION_QUOTA_EXCEEDED'
-      throw err
-    }
-    const nextUsed = used + 1
-    const now = new Date().toISOString()
-    registry.quotas[quotaInfo.quotaKey] = {
-      ...entry,
-      maxCalls: max,
-      usedCalls: nextUsed,
-      updatedAt: now
-    }
-    writeJsonAtomic(absRegPath, registry)
-    if (process.platform !== 'win32' && existsSync(absRegPath)) {
-      try { chmodSync(absRegPath, 0o600) } catch { /* ignore */ }
-    }
-    return {
-      ...quotaInfo,
-      maxCalls: max,
-      usedCalls: nextUsed,
-      remainingCalls: Math.max(0, max - nextUsed)
-    }
-  })
 }
 
 function runGit(cwd, args) {
@@ -475,6 +290,33 @@ function recomputeCostTotals(cost, reservedUsd = 0) {
   cost.totals.measuredUsd = (allBucketsComplete && allMeasured) ? Number(floor.toFixed(8)) : null
 }
 
+function computeAdditionalHoldoutObservedUsd(pricing, pendingArms, evalResults) {
+  let usd = 0
+  for (const item of pendingArms) {
+    if (pricing && item.subagentComplete) {
+      const c = computeUsageCostUsd(item.armUsage, item.armModel, pricing)
+      if (c.usd !== null) usd += c.usd
+    }
+  }
+  for (const entry of evalResults) {
+    const jr = entry.evalCompare?.judgeResources
+    if (!jr || !Number.isSafeInteger(jr.judgeCalls) || jr.judgeCalls <= 0) continue
+    if (typeof jr.measuredUsd === 'number' && Number.isFinite(jr.measuredUsd)) {
+      usd += jr.measuredUsd
+    } else if (Array.isArray(jr.entries)) {
+      for (const je of jr.entries) {
+        if (typeof je.costUsd === 'number' && Number.isFinite(je.costUsd)) {
+          usd += je.costUsd
+        } else if (pricing) {
+          const c = computeUsageCostUsd(je.usage, je.model, pricing)
+          if (c.known && c.complete && c.usd !== null) usd += c.usd
+        }
+      }
+    }
+  }
+  return usd
+}
+
 function settleArmCostAndTokens(ledger, item) {
   let armCostUsd = null
   let costComplete = item.subagentComplete
@@ -661,6 +503,8 @@ function sanitizeExperimentForPublic(exp) {
       repeats: exp.repeats,
       modelConsistency: exp.modelConsistency ?? null,
       budgetExceeded: Boolean(exp.budgetExceeded),
+      ...(exp.sanitizedEvalVerdict && { evalVerdict: exp.sanitizedEvalVerdict }),
+      ...(exp.admissionDecision && { admissionDecision: exp.admissionDecision }),
       metrics: exp.sanitizedValidationMetrics ?? null,
       budgetReceipt: exp.budgetReceipt,
       createdAt: exp.createdAt,
@@ -678,6 +522,8 @@ function computeBudgetView(ledger) {
   const caps = ledger.budget.caps
   const settled = ledger.budget.settled
   const spentUsd = ledger.cost.totals.observedFloorUsd ?? 0
+  const overageCandidates = Math.max(0, settled.candidates - caps.maxCandidates)
+  const overageReplayCalls = Math.max(0, settled.replayCalls - caps.maxReplayCalls)
   const overageTokens = caps.maxTotalTokens !== null
     ? Math.max(0, settled.totalTokens - caps.maxTotalTokens)
     : 0
@@ -709,9 +555,11 @@ function computeBudgetView(ledger) {
       validationCalls: ledger.validationQuota ? ledger.validationQuota.remainingCalls : null
     },
     overage: {
+      candidates: overageCandidates,
+      replayCalls: overageReplayCalls,
       totalTokens: overageTokens,
       costUsd: overageUsd,
-      exceeded: overageTokens > 0 || overageUsd > 1e-12
+      exceeded: overageCandidates > 0 || overageReplayCalls > 0 || overageTokens > 0 || overageUsd > 1e-12
     },
     guarantee: {
       candidates: 'hard_pre_exec',
@@ -753,6 +601,8 @@ function syncLedgerViews(archiveDir, ledger) {
   const publicValidationQuota = ledger.validationQuota
     ? {
       validationDatasetHash: ledger.validationQuota.validationDatasetHash,
+      quotaScope: ledger.validationQuota.quotaScope ?? (ledger.project ? 'project_dataset' : 'campaign_local'),
+      crossCampaignProtected: ledger.validationQuota.crossCampaignProtected ?? Boolean(ledger.project),
       maxCalls: ledger.validationQuota.maxCalls,
       usedCalls: ledger.validationQuota.usedCalls,
       remainingCalls: ledger.validationQuota.remainingCalls
@@ -804,9 +654,21 @@ function syncLedgerViews(archiveDir, ledger) {
 
   writeJsonAtomic(join(dir, 'public', 'state.json'), publicState)
 
-  // Host-level state.json keeps evalFreeze, reservedTasks, and holdout for host verify/status/report.
+  const hostBudgetView = ledger.verificationBudget
+    ? {
+      ...budgetView,
+      verification: {
+        mode: ledger.verificationBudget.mode,
+        caps: ledger.verificationBudget.caps,
+        settled: ledger.verificationBudget.settled
+      }
+    }
+    : budgetView
+
+  // Host-level state.json keeps evalFreeze, reservedTasks, verificationBudget, and holdout for host verify/status/report.
   const hostState = {
     ...publicState,
+    budget: hostBudgetView,
     evalFreeze: ledger.evalFreeze,
     reservedTasks: ledger.reservedTasks,
     ...(ledger.holdout !== undefined && { holdout: ledger.holdout })
@@ -815,6 +677,64 @@ function syncLedgerViews(archiveDir, ledger) {
   const summaryPath = join(dir, 'summary.md')
   writeTextAtomic(summaryPath, renderArchiveSummaryMd(hostState, { archiveDir: dir, outPath: summaryPath }))
   return { publicState, hostState }
+}
+
+function ensureBudgetOverageFields(budget) {
+  if (!budget || typeof budget !== 'object') return budget
+  if (!budget.caps || !budget.settled) return budget
+  const caps = budget.caps
+  const settled = budget.settled
+  const prev = budget.overage && typeof budget.overage === 'object' ? budget.overage : {}
+  const candidates = caps.maxCandidates != null ? Math.max(0, (settled.candidates ?? 0) - caps.maxCandidates) : (prev.candidates ?? 0)
+  const replayCalls = caps.maxReplayCalls != null ? Math.max(0, (settled.replayCalls ?? 0) - caps.maxReplayCalls) : (prev.replayCalls ?? 0)
+  const totalTokens = caps.maxTotalTokens != null ? Math.max(0, (settled.totalTokens ?? 0) - caps.maxTotalTokens) : (prev.totalTokens ?? 0)
+  const costUsd = caps.maxCostUsd != null
+    ? Number(Math.max(0, (settled.costUsd ?? 0) - caps.maxCostUsd).toFixed(8))
+    : (prev.costUsd ?? 0)
+  return {
+    ...budget,
+    overage: {
+      ...prev,
+      candidates,
+      replayCalls,
+      totalTokens,
+      costUsd,
+      exceeded: candidates > 0 || replayCalls > 0 || totalTokens > 0 || costUsd > 1e-12
+    }
+  }
+}
+
+export function readHostLedgerStatusFields(archiveDir) {
+  const dir = resolve(archiveDir)
+  const ledgerPath = join(dir, 'vault', 'ledger.json')
+  if (!existsSync(ledgerPath)) return null
+  const ledger = readJson(ledgerPath)
+  const budgetView = computeBudgetView(ledger)
+  const hostBudgetView = ledger.verificationBudget
+    ? {
+      ...budgetView,
+      verification: {
+        mode: ledger.verificationBudget.mode,
+        caps: ledger.verificationBudget.caps,
+        settled: ledger.verificationBudget.settled
+      }
+    }
+    : budgetView
+  const publicValidationQuota = ledger.validationQuota
+    ? {
+      validationDatasetHash: ledger.validationQuota.validationDatasetHash,
+      quotaScope: ledger.validationQuota.quotaScope ?? (ledger.project ? 'project_dataset' : 'campaign_local'),
+      crossCampaignProtected: ledger.validationQuota.crossCampaignProtected ?? Boolean(ledger.project),
+      maxCalls: ledger.validationQuota.maxCalls,
+      usedCalls: ledger.validationQuota.usedCalls,
+      remainingCalls: ledger.validationQuota.remainingCalls
+    }
+    : null
+  return {
+    budget: hostBudgetView,
+    ...(ledger.cost !== undefined && { cost: ledger.cost }),
+    ...(publicValidationQuota && { validationQuota: publicValidationQuota })
+  }
 }
 
 function loadVaultLedger(archiveDir) {
@@ -951,11 +871,11 @@ export function initLedger(loadedConfig, opts = {}) {
     writeJsonAtomic(join(dir, 'vault', 'eval-freeze.json'), evalFreeze)
   }
 
-  const projectKey = config.project ?? config.campaign
   const quotaRegistryPath = opts.quotaRegistryPath ?? config.sandbox?.quotaRegistryPath ?? defaultQuotaRegistryPath()
   const validationQuota = loadOrInitValidationQuota({
     quotaRegistryPath,
-    projectKey,
+    project: config.project ?? null,
+    campaign: config.campaign,
     validationCfg: config.validation ?? null,
     configuredMaxCalls: config.budget.maxValidationCalls ?? 5,
     resetValidationQuota: Boolean(opts.resetValidationQuota)
@@ -1068,9 +988,37 @@ export function initLedger(loadedConfig, opts = {}) {
     holdoutFreeze,
     reservedTasks,
     validationQuota,
+    verificationPlan: config.verificationPlan ?? null,
+    preRegisteredHoldout: config.holdout
+      ? {
+        holdoutDatasetHash: computeHoldoutDatasetHash(config.holdout),
+        repeats: config.holdout.repeats,
+        targetRule: 'best_admitted',
+        registeredAt: now
+      }
+      : null,
+    holdoutHistory: [],
     counters: {
       nextExperimentSeq: 1,
-      nextRunSeq: 1
+      nextRunSeq: 1,
+      nextHoldoutAttemptSeq: 1
+    },
+    verificationBudget: {
+      mode: config.budget.verification?.mode ?? 'within_total',
+      caps: {
+        maxHoldoutAttempts: config.budget.verification?.maxHoldoutAttempts ?? null,
+        maxReplayCalls: config.budget.verification?.maxReplayCalls ?? null,
+        maxTotalTokens: config.budget.verification?.maxTotalTokens ?? null,
+        maxCostUsd: config.budget.verification?.maxCostUsd ?? null
+      },
+      settled: {
+        attempts: 0,
+        replayCalls: 0,
+        arms: 0,
+        totalTokens: 0,
+        costUsd: 0
+      },
+      activeReservations: []
     },
     budget: {
       tokenAccountingComplete: true,
@@ -2109,13 +2057,20 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         if (armCostUsd !== null) batchObservedUsd += armCostUsd
 
         const isTreatmentArm = item.armRole === 'candidate'
+        const singleStatus = item.eArm?.verdict?.status ?? item.rArm?.status ?? 'error'
+        const singleScore = finiteOrNull(item.eArm?.verdict?.score)
+        const pairwiseStatus = isTreatmentArm ? (item.eComp?.pairwiseVerdict?.status ?? null) : null
         const effectiveStatus = isTreatmentArm
-          ? (item.eComp?.admissionVerdict?.status ?? item.eArm?.admissionVerdict?.status ?? item.eArm?.verdict?.status ?? item.rArm?.status ?? 'error')
-          : (item.eArm?.verdict?.status ?? item.rArm?.status ?? 'error')
+          ? (item.eComp?.admissionVerdict?.status ?? item.eArm?.admissionVerdict?.status ?? singleStatus)
+          : singleStatus
         const effectiveScore = isTreatmentArm
           ? finiteOrNull(item.eComp?.admissionVerdict?.score ?? item.eArm?.admissionVerdict?.score ?? item.eArm?.verdict?.score)
-          : finiteOrNull(item.eArm?.verdict?.score)
-        const failedEvaluators = extractFailedEvaluatorsForArm(item.eArm, isTreatmentArm ? item.eComp : null)
+          : singleScore
+        const singleFailedEvaluators = extractFailedEvaluatorsForArm(item.eArm, null)
+        const pairwiseFailedEvaluators = isTreatmentArm
+          ? extractFailedEvaluatorsForArm(null, item.eComp)
+          : []
+        const failedEvaluators = [...new Set([...singleFailedEvaluators, ...pairwiseFailedEvaluators])]
         const branchSessionId = item.rArm?.branchSessionId ?? item.rArm?.id ?? null
 
         const runRecord = {
@@ -2131,7 +2086,14 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           baseContextHash: prepared.evaluationContext.baseContextHash,
           status: effectiveStatus,
           score: effectiveScore,
+          singleStatus,
+          singleScore,
+          admissionStatus: effectiveStatus,
+          ...(pairwiseStatus !== null && { pairwiseStatus }),
+          ...(isTreatmentArm && prepared.baselineId && { opponentBaselineId: prepared.baselineId }),
           failedEvaluators,
+          singleFailedEvaluators,
+          ...(isTreatmentArm && { pairwiseFailedEvaluators }),
           requestedProvider: item.requestedProvider,
           requestedModel: item.requestedModel,
           requestedReasoningEffort: item.requestedReasoningEffort,
@@ -2290,6 +2252,9 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
 
       let expStatus = 'completed'
       let expReason = 'Experiment completed.'
+      let expEvalVerdict = null
+      let expSanitizedEvalVerdict = null
+      let expAdmissionDecision = null
       let comparability = 'subset_paired'
       let sanitizedValidationMetrics = null
       let calibrationTasks = null
@@ -2362,6 +2327,9 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             ledger.config.validation.admission,
             { seedMetrics: ledger.config.validation.baselineMode === 'seed' ? baseMetrics : null }
           )
+          expEvalVerdict = valAdmission.evalVerdict
+          expSanitizedEvalVerdict = sanitizeEvalVerdictForPublic(valAdmission.evalVerdict)
+          expAdmissionDecision = valAdmission.admissionDecision
           expStatus = valAdmission.status
           expReason = valAdmission.status === 'admitted'
             ? 'Validation gate passed.'
@@ -2376,6 +2344,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           repeats: prepared.repeats,
           modelConsistency: valModelMismatch ? 'mismatch' : batchModelCheck.status,
           budgetExceeded,
+          ...(expSanitizedEvalVerdict && { evalVerdict: expSanitizedEvalVerdict }),
+          ...(expAdmissionDecision && { admissionDecision: expAdmissionDecision }),
           metrics: sanitizedValidationMetrics
         }
         liveCand.stage = 'validation'
@@ -2427,6 +2397,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             ledger.config.admission,
             { seedMetrics: comparability === 'canonical_full' ? (seedCandidate?.metrics ?? (prepared.baselineId === 'seed' ? baseMetrics : null)) : null }
           )
+          expEvalVerdict = admission.evalVerdict
+          expAdmissionDecision = admission.admissionDecision
           expStatus = admission.status
           expReason = admission.reason
         }
@@ -2461,6 +2433,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           repeatCount: candMetrics?.repeatCount ?? prepared.repeats,
           status: expStatus,
           reason: expReason,
+          ...(expEvalVerdict && { evalVerdict: expEvalVerdict }),
+          ...(expAdmissionDecision && { admissionDecision: expAdmissionDecision }),
           metrics: candMetrics
         }
 
@@ -2470,6 +2444,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           const failedPriorValidation = liveCand.validation && liveCand.validation.status !== 'admitted'
           liveCand.metrics = candMetrics
           liveCand.aggregateVerdict = aggComp?.verdict ?? cumulativeAggregate?.verdict ?? null
+          if (expEvalVerdict) liveCand.evalVerdict = expEvalVerdict
+          if (expAdmissionDecision) liveCand.admissionDecision = expAdmissionDecision
           if (!failedPriorValidation) {
             liveCand.status = expStatus
             liveCand.canonicalEligible = expStatus === 'admitted'
@@ -2498,6 +2474,9 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         baselineId: prepared.baselineId,
         status: expStatus,
         reason: expReason,
+        ...(expEvalVerdict && { evalVerdict: expEvalVerdict }),
+        ...(expSanitizedEvalVerdict && { sanitizedEvalVerdict: expSanitizedEvalVerdict }),
+        ...(expAdmissionDecision && { admissionDecision: expAdmissionDecision }),
         comparability,
         modelConsistency: (split === 'validation' && batchModelCheck.crossArmModelDrift === true)
           ? 'mismatch'
@@ -2710,7 +2689,7 @@ export function queryLedger(archiveDir, request = {}) {
       candidateStatusCounts: statusCounts,
       experimentCount: (state.experimentIndex ?? []).length,
       experimentComparabilityCounts: comparabilityCounts,
-      budget: state.budget ?? { settled: state.budgetUsed },
+      budget: ensureBudgetOverageFields(state.budget ?? { settled: state.budgetUsed }),
       cost: state.cost ?? null,
       validationQuota: state.validationQuota ?? null
     }
@@ -2723,7 +2702,7 @@ export function queryLedger(archiveDir, request = {}) {
       action: 'query',
       view: 'budget',
       archive: dir,
-      budget: state.budget ?? { settled: state.budgetUsed },
+      budget: ensureBudgetOverageFields(state.budget ?? { settled: state.budgetUsed }),
       cost: state.cost ?? null,
       validationQuota: state.validationQuota ?? null
     }
@@ -2824,38 +2803,62 @@ export function queryLedger(archiveDir, request = {}) {
         passRuns: 0,
         failRuns: 0,
         errorRuns: 0,
+        inconclusiveRuns: 0,
+        singlePassRuns: 0,
+        singleFailRuns: 0,
+        pairwiseRejectedRuns: 0,
         scoreSum: 0,
         scoreCount: 0,
         failedEvaluators: new Set(),
+        experimentIds: new Set(),
         runIds: []
       }
       cells.set(key, cell)
     }
+    const admStatus = r.admissionStatus ?? r.status
+    const sngStatus = r.singleStatus ?? r.status
     cell.totalRuns += 1
-    if (r.status === 'pass') cell.passRuns += 1
-    else if (r.status === 'fail') cell.failRuns += 1
-    else if (r.status === 'error') cell.errorRuns += 1
+    if (admStatus === 'pass') cell.passRuns += 1
+    else if (admStatus === 'fail') cell.failRuns += 1
+    else if (admStatus === 'error') cell.errorRuns += 1
+    else cell.inconclusiveRuns += 1
+    if (sngStatus === 'pass') cell.singlePassRuns += 1
+    else if (sngStatus === 'fail') cell.singleFailRuns += 1
+    if (sngStatus === 'pass' && admStatus === 'fail') cell.pairwiseRejectedRuns += 1
     if (typeof r.score === 'number' && Number.isFinite(r.score)) {
       cell.scoreSum += r.score
       cell.scoreCount += 1
     }
     for (const fe of r.failedEvaluators ?? []) cell.failedEvaluators.add(fe)
+    if (r.experimentId) cell.experimentIds.add(r.experimentId)
     cell.runIds.push(r.runId)
   }
 
   const matrix = [...cells.values()]
-    .map(c => ({
-      taskId: c.taskId,
-      candidateId: c.candidateId,
-      totalRuns: c.totalRuns,
-      passRuns: c.passRuns,
-      failRuns: c.failRuns,
-      errorRuns: c.errorRuns,
-      passRate: c.totalRuns > 0 ? Number((c.passRuns / c.totalRuns).toFixed(6)) : null,
-      meanScore: c.scoreCount > 0 ? Number((c.scoreSum / c.scoreCount).toFixed(6)) : null,
-      failedEvaluators: [...c.failedEvaluators].sort(),
-      runIds: c.runIds
-    }))
+    .map(c => {
+      const decisiveRuns = c.passRuns + c.failRuns
+      const singleDecisiveRuns = c.singlePassRuns + c.singleFailRuns
+      return {
+        taskId: c.taskId,
+        candidateId: c.candidateId,
+        totalRuns: c.totalRuns,
+        passRuns: c.passRuns,
+        failRuns: c.failRuns,
+        errorRuns: c.errorRuns,
+        inconclusiveRuns: c.inconclusiveRuns,
+        decisiveRuns,
+        passRate: c.totalRuns > 0 ? Number((c.passRuns / c.totalRuns).toFixed(6)) : null,
+        singlePassRuns: c.singlePassRuns,
+        singleFailRuns: c.singleFailRuns,
+        singleDecisiveRuns,
+        singlePassRate: singleDecisiveRuns > 0 ? Number((c.singlePassRuns / singleDecisiveRuns).toFixed(6)) : null,
+        pairwiseRejectedRuns: c.pairwiseRejectedRuns,
+        meanScore: c.scoreCount > 0 ? Number((c.scoreSum / c.scoreCount).toFixed(6)) : null,
+        failedEvaluators: [...c.failedEvaluators].sort(),
+        experimentIds: [...c.experimentIds].sort(),
+        runIds: c.runIds
+      }
+    })
     .sort((a, b) => a.taskId.localeCompare(b.taskId) || a.candidateId.localeCompare(b.candidateId))
 
   return {
@@ -2870,10 +2873,350 @@ export function queryLedger(archiveDir, request = {}) {
   }
 }
 
-export function diffCandidates(archiveDir, { candidateA, candidateB, baseContextHash = null } = {}) {
+function summarizeRunRates(runs, statusKey = 'status') {
+  let pass = 0
+  let fail = 0
+  let error = 0
+  let inconclusive = 0
+  for (const r of runs) {
+    const st = statusKey === 'singleStatus' ? (r.singleStatus ?? r.status) : (r.admissionStatus ?? r.status)
+    if (st === 'pass') pass += 1
+    else if (st === 'fail') fail += 1
+    else if (st === 'error') error += 1
+    else inconclusive += 1
+  }
+  const decisive = pass + fail
+  const rawPassRate = decisive > 0 ? pass / decisive : null
+  return {
+    total: runs.length,
+    pass,
+    fail,
+    error,
+    inconclusive,
+    decisive,
+    rawPassRate,
+    passRate: rawPassRate !== null ? Number(rawPassRate.toFixed(6)) : null
+  }
+}
+
+function computeRepeatAlignment(runsA, runsB) {
+  const byRepA = new Map()
+  const byRepB = new Map()
+  for (const r of runsA) {
+    const k = `${r.experimentId}\0${r.repeat ?? 'none'}`
+    if (!byRepA.has(k)) byRepA.set(k, [])
+    byRepA.get(k).push(r)
+  }
+  for (const r of runsB) {
+    const k = `${r.experimentId}\0${r.repeat ?? 'none'}`
+    if (!byRepB.has(k)) byRepB.set(k, [])
+    byRepB.get(k).push(r)
+  }
+  const allKeys = new Set([...byRepA.keys(), ...byRepB.keys()])
+  let matchedRepeatPairs = 0
+  let unmatchedRepeatsA = 0
+  let unmatchedRepeatsB = 0
+  let excludedErrorOrInconclusivePairs = 0
+  const isDecisive = r => {
+    const st = r.admissionStatus ?? r.status
+    return st === 'pass' || st === 'fail'
+  }
+  for (const k of allKeys) {
+    const aList = byRepA.get(k) ?? []
+    const bList = byRepB.get(k) ?? []
+    const pairCount = Math.min(aList.length, bList.length)
+    matchedRepeatPairs += pairCount
+    for (let i = 0; i < pairCount; i++) {
+      if (!isDecisive(aList[i]) || !isDecisive(bList[i])) excludedErrorOrInconclusivePairs += 1
+    }
+    unmatchedRepeatsA += Math.max(0, aList.length - pairCount)
+    unmatchedRepeatsB += Math.max(0, bList.length - pairCount)
+  }
+  return {
+    matchedRepeatPairs,
+    unmatchedRepeatsA,
+    unmatchedRepeatsB,
+    excludedErrorOrInconclusivePairs
+  }
+}
+
+function meanOfFinite(values) {
+  const valid = values.filter(v => typeof v === 'number' && Number.isFinite(v))
+  if (valid.length === 0) return null
+  return Number((valid.reduce((acc, v) => acc + v, 0) / valid.length).toFixed(6))
+}
+
+function buildContemporaneousPaired(validRuns, expById, idA, idB, { baseContextHash = null, experimentId = null } = {}) {
+  const emptyDenominators = {
+    sourceExperiments: 0,
+    excludedRuns: 0,
+    totalRunsA: 0,
+    totalRunsB: 0,
+    decisiveRunsA: 0,
+    decisiveRunsB: 0,
+    matchedRepeatPairs: 0,
+    unmatchedRepeatsA: 0,
+    unmatchedRepeatsB: 0,
+    excludedErrorOrInconclusivePairs: 0
+  }
+  const byExp = new Map()
+  for (const r of validRuns) {
+    if (!byExp.has(r.experimentId)) byExp.set(r.experimentId, { a: [], b: [], rolesA: new Set(), rolesB: new Set() })
+    const bucket = byExp.get(r.experimentId)
+    if (r.candidateId === idA) {
+      bucket.a.push(r)
+      if (r.armRole) bucket.rolesA.add(r.armRole)
+    } else if (r.candidateId === idB) {
+      bucket.b.push(r)
+      if (r.armRole) bucket.rolesB.add(r.armRole)
+    }
+  }
+
+  const sharedExpIds = []
+  for (const [expId, b] of byExp.entries()) {
+    if (b.a.length === 0 || b.b.length === 0) continue
+    // Require distinct arm roles when armRole is recorded so self-comparisons or malformed duplicates are excluded.
+    const sameRoleOnly = b.rolesA.size === 1 && b.rolesB.size === 1 && [...b.rolesA][0] === [...b.rolesB][0]
+    if (sameRoleOnly) continue
+    sharedExpIds.push(expId)
+  }
+  sharedExpIds.sort()
+
+  if (sharedExpIds.length === 0) {
+    return {
+      comparable: false,
+      reason: 'no_shared_experiment',
+      unit: 'task',
+      sourceExperimentIds: [],
+      baseContextHash: baseContextHash ?? null,
+      pairedTaskCount: 0,
+      improvedTasks: [],
+      regressedTasks: [],
+      tiedTasks: [],
+      excludedTasks: [],
+      passRateMeanA: null,
+      passRateMeanB: null,
+      passRateDeltaMean: null,
+      denominators: emptyDenominators,
+      perTask: []
+    }
+  }
+
+  const ctxSet = new Set(sharedExpIds.map(id => expById.get(id)?.evaluationContext?.baseContextHash ?? null).filter(Boolean))
+  if (ctxSet.size > 1 && !baseContextHash && !experimentId) {
+    return {
+      comparable: false,
+      reason: 'multiple_distinct_contexts',
+      availableContextHashes: [...ctxSet].sort(),
+      unit: 'task',
+      sourceExperimentIds: sharedExpIds,
+      baseContextHash: null,
+      pairedTaskCount: 0,
+      improvedTasks: [],
+      regressedTasks: [],
+      tiedTasks: [],
+      excludedTasks: [],
+      passRateMeanA: null,
+      passRateMeanB: null,
+      passRateDeltaMean: null,
+      denominators: { ...emptyDenominators, sourceExperiments: sharedExpIds.length },
+      perTask: []
+    }
+  }
+
+  const byTask = new Map()
+  for (const expId of sharedExpIds) {
+    const expBucket = byExp.get(expId)
+    for (const r of [...expBucket.a, ...expBucket.b]) {
+      let t = byTask.get(r.taskId)
+      if (!t) {
+        t = { a: [], b: [], expIds: new Set() }
+        byTask.set(r.taskId, t)
+      }
+      t.expIds.add(expId)
+      if (r.candidateId === idA) t.a.push(r)
+      else if (r.candidateId === idB) t.b.push(r)
+    }
+  }
+
+  const improvedTasks = []
+  const regressedTasks = []
+  const tiedTasks = []
+  const excludedTasks = []
+  const perTask = []
+  const totals = {
+    sourceExperiments: sharedExpIds.length,
+    totalRunsA: 0,
+    totalRunsB: 0,
+    decisiveRunsA: 0,
+    decisiveRunsB: 0,
+    matchedRepeatPairs: 0,
+    unmatchedRepeatsA: 0,
+    unmatchedRepeatsB: 0,
+    excludedErrorOrInconclusivePairs: 0
+  }
+
+  for (const taskId of [...byTask.keys()].sort()) {
+    const bucket = byTask.get(taskId)
+    if (bucket.a.length === 0 || bucket.b.length === 0) continue
+    const statsA = summarizeRunRates(bucket.a, 'status')
+    const statsB = summarizeRunRates(bucket.b, 'status')
+    const singleA = summarizeRunRates(bucket.a, 'singleStatus')
+    const singleB = summarizeRunRates(bucket.b, 'singleStatus')
+    const align = computeRepeatAlignment(bucket.a, bucket.b)
+    totals.totalRunsA += statsA.total
+    totals.totalRunsB += statsB.total
+    totals.decisiveRunsA += statsA.decisive
+    totals.decisiveRunsB += statsB.decisive
+    totals.matchedRepeatPairs += align.matchedRepeatPairs
+    totals.unmatchedRepeatsA += align.unmatchedRepeatsA
+    totals.unmatchedRepeatsB += align.unmatchedRepeatsB
+    totals.excludedErrorOrInconclusivePairs += align.excludedErrorOrInconclusivePairs
+
+    const delta = (statsA.rawPassRate !== null && statsB.rawPassRate !== null)
+      ? Number((statsB.rawPassRate - statsA.rawPassRate).toFixed(6))
+      : null
+    const singleDelta = (singleA.rawPassRate !== null && singleB.rawPassRate !== null)
+      ? Number((singleB.rawPassRate - singleA.rawPassRate).toFixed(6))
+      : null
+
+    if (delta === null) excludedTasks.push(taskId)
+    else if (delta > 1e-9) improvedTasks.push(taskId)
+    else if (delta < -1e-9) regressedTasks.push(taskId)
+    else tiedTasks.push(taskId)
+
+    perTask.push({
+      taskId,
+      experimentIds: [...bucket.expIds].sort(),
+      runsA: statsA.total,
+      runsB: statsB.total,
+      decisiveRunsA: statsA.decisive,
+      decisiveRunsB: statsB.decisive,
+      errorRunsA: statsA.error,
+      errorRunsB: statsB.error,
+      passRateA: statsA.passRate,
+      passRateB: statsB.passRate,
+      passRateDelta: delta,
+      singlePassRateA: singleA.passRate,
+      singlePassRateB: singleB.passRate,
+      singlePassRateDelta: singleDelta,
+      pairedRepeats: align.matchedRepeatPairs,
+      unmatchedRepeatsA: align.unmatchedRepeatsA,
+      unmatchedRepeatsB: align.unmatchedRepeatsB,
+      excludedErrorOrInconclusivePairs: align.excludedErrorOrInconclusivePairs,
+      runIdsA: bucket.a.map(r => r.runId),
+      runIdsB: bucket.b.map(r => r.runId)
+    })
+  }
+
+  return {
+    comparable: perTask.length > 0,
+    ...(perTask.length === 0 && { reason: 'no_shared_tasks' }),
+    unit: 'task',
+    sourceExperimentIds: sharedExpIds,
+    baseContextHash: baseContextHash ?? (ctxSet.size === 1 ? [...ctxSet][0] : null),
+    pairedTaskCount: perTask.length,
+    improvedTasks,
+    regressedTasks,
+    tiedTasks,
+    excludedTasks,
+    passRateMeanA: meanOfFinite(perTask.map(t => t.passRateA)),
+    passRateMeanB: meanOfFinite(perTask.map(t => t.passRateB)),
+    passRateDeltaMean: meanOfFinite(perTask.map(t => t.passRateDelta)),
+    denominators: totals,
+    perTask
+  }
+}
+
+function buildHistoricalPooled(validRuns, idA, idB) {
+  const byTask = new Map()
+  const expSetA = new Set()
+  const expSetB = new Set()
+  const ctxSetA = new Set()
+  const ctxSetB = new Set()
+  for (const r of validRuns) {
+    let t = byTask.get(r.taskId)
+    if (!t) {
+      t = { a: [], b: [] }
+      byTask.set(r.taskId, t)
+    }
+    if (r.candidateId === idA) {
+      t.a.push(r)
+      if (r.experimentId) expSetA.add(r.experimentId)
+      if (r.baseContextHash) ctxSetA.add(r.baseContextHash)
+    } else if (r.candidateId === idB) {
+      t.b.push(r)
+      if (r.experimentId) expSetB.add(r.experimentId)
+      if (r.baseContextHash) ctxSetB.add(r.baseContextHash)
+    }
+  }
+  const perTask = []
+  let sampleImbalance = false
+  for (const taskId of [...byTask.keys()].sort()) {
+    const bucket = byTask.get(taskId)
+    if (bucket.a.length === 0 || bucket.b.length === 0) continue
+    const statsA = summarizeRunRates(bucket.a, 'status')
+    const statsB = summarizeRunRates(bucket.b, 'status')
+    const singleA = summarizeRunRates(bucket.a, 'singleStatus')
+    const singleB = summarizeRunRates(bucket.b, 'singleStatus')
+    if (statsA.total !== statsB.total) sampleImbalance = true
+    const delta = (statsA.rawPassRate !== null && statsB.rawPassRate !== null)
+      ? Number((statsB.rawPassRate - statsA.rawPassRate).toFixed(6))
+      : null
+    const singleDelta = (singleA.rawPassRate !== null && singleB.rawPassRate !== null)
+      ? Number((singleB.rawPassRate - singleA.rawPassRate).toFixed(6))
+      : null
+    perTask.push({
+      taskId,
+      runsA: statsA.total,
+      runsB: statsB.total,
+      decisiveRunsA: statsA.decisive,
+      decisiveRunsB: statsB.decisive,
+      errorRunsA: statsA.error,
+      errorRunsB: statsB.error,
+      passRateA: statsA.passRate,
+      passRateB: statsB.passRate,
+      passRateDelta: delta,
+      singlePassRateA: singleA.passRate,
+      singlePassRateB: singleB.passRate,
+      singlePassRateDelta: singleDelta,
+      experimentIdsA: [...new Set(bucket.a.map(r => r.experimentId).filter(Boolean))].sort(),
+      experimentIdsB: [...new Set(bucket.b.map(r => r.experimentId).filter(Boolean))].sort()
+    })
+  }
+  const allCtx = new Set([...ctxSetA, ...ctxSetB])
+  return {
+    unit: 'pooled_historical_runs',
+    sourceExperimentIdsA: [...expSetA].sort(),
+    sourceExperimentIdsB: [...expSetB].sort(),
+    contextHashesA: [...ctxSetA].sort(),
+    contextHashesB: [...ctxSetB].sort(),
+    mixedContexts: allCtx.size > 1,
+    sampleImbalance,
+    pairedTaskCount: perTask.length,
+    passRateMeanA: meanOfFinite(perTask.map(t => t.passRateA)),
+    passRateMeanB: meanOfFinite(perTask.map(t => t.passRateB)),
+    passRateDeltaMean: meanOfFinite(perTask.map(t => t.passRateDelta)),
+    perTask
+  }
+}
+
+export function diffCandidates(archiveDir, {
+  candidateA,
+  candidateB,
+  baseContextHash = null,
+  experimentId = null,
+  scope = 'both'
+} = {}) {
   const dir = resolve(archiveDir)
   const idA = assertNonEmptyString(candidateA, 'candidateA')
   const idB = assertNonEmptyString(candidateB, 'candidateB')
+  if (!DIFF_SCOPES.includes(scope)) {
+    throw new Error(`Invalid scope "${String(scope)}": expected one of ${DIFF_SCOPES.join(', ')}`)
+  }
+  if (experimentId !== null && experimentId !== undefined) {
+    assertNonEmptyString(experimentId, 'experimentId')
+  }
   const pubStatePath = join(dir, 'public', 'state.json')
   const state = existsSync(pubStatePath) ? readJson(pubStatePath) : readJson(join(dir, 'state.json'))
 
@@ -2883,17 +3226,40 @@ export function diffCandidates(archiveDir, { candidateA, candidateB, baseContext
   if (!candB) throw new Error(`Candidate "${idB}" not found in archive`)
 
   const snapshotDiff = diffCandidateSnapshots(candA, candB)
+  const expQuery = queryLedger(dir, { view: 'experiments', split: 'search' })
+  const expById = new Map((expQuery.experiments ?? []).map(e => [e.id, e]))
   const runsQuery = queryLedger(dir, {
     view: 'runs',
     candidateIds: [idA, idB],
     ...(baseContextHash && { baseContextHash })
   })
 
-  // Group runs by taskId across shared contexts (note: when comparing vs "seed", seed runs may have been
-  // recorded as baseline arms under another experiment's baseContextHash, so we pair by taskId within matching
-  // dataset/split search runs or exact baseContextHash when requested).
+  const validRuns = []
+  let excludedInvalidExpRuns = 0
+  for (const r of runsQuery.runs) {
+    if (experimentId && r.experimentId !== experimentId) continue
+    const exp = expById.get(r.experimentId)
+    if (exp && (exp.modelConsistency === 'mismatch' || exp.budgetExceeded === true || exp.comparability === 'incomparable' || exp.isCalibration === true)) {
+      excludedInvalidExpRuns += 1
+      continue
+    }
+    validRuns.push(r)
+  }
+
+  const contemporaneousPaired = (scope === 'both' || scope === 'contemporaneous')
+    ? buildContemporaneousPaired(validRuns, expById, idA, idB, { baseContextHash, experimentId })
+    : undefined
+  if (contemporaneousPaired) {
+    contemporaneousPaired.denominators.excludedRuns = excludedInvalidExpRuns
+  }
+  const historicalPooled = (scope === 'both' || scope === 'historical')
+    ? buildHistoricalPooled(validRuns, idA, idB)
+    : undefined
+
+  // Legacy pooled v0.4 pairedOutcomes retained for schemaVersion 1 compatibility.
   const byTask = new Map()
   for (const r of runsQuery.runs) {
+    if (experimentId && r.experimentId !== experimentId) continue
     let entry = byTask.get(r.taskId)
     if (!entry) {
       entry = { [idA]: [], [idB]: [] }
@@ -2901,12 +3267,10 @@ export function diffCandidates(archiveDir, { candidateA, candidateB, baseContext
     }
     if (entry[r.candidateId]) entry[r.candidateId].push(r)
   }
-
   const improvedTasks = []
   const regressedTasks = []
   const tiedTasks = []
   const perTask = []
-
   for (const taskId of [...byTask.keys()].sort()) {
     const bucket = byTask.get(taskId)
     const runsA = bucket[idA]
@@ -2935,8 +3299,14 @@ export function diffCandidates(archiveDir, { candidateA, candidateB, baseContext
     archive: dir,
     candidateA: idA,
     candidateB: idB,
+    scope,
+    ...(experimentId && { experimentId }),
     snapshotDiff,
+    ...(contemporaneousPaired !== undefined && { contemporaneousPaired }),
+    ...(historicalPooled !== undefined && { historicalPooled }),
     pairedOutcomes: {
+      legacySemantics: 'pooled_public_runs_v04',
+      preferField: 'contemporaneousPaired',
       pairedTaskCount: perTask.length,
       improvedTasks,
       regressedTasks,
@@ -3042,13 +3412,67 @@ export function exportCandidate(archiveDir, { candidateId = null, outDir }) {
 export function verifyLedgerHoldout(archiveDir, holdoutInput, {
   candidateId,
   outPath,
+  retryOfAttemptId = null,
+  quotaRegistryPath: quotaRegOverride = null,
   tools,
   useSandbox = true,
   rawToolOpts = {}
 } = {}) {
   const dir = resolve(archiveDir)
+  const ensureVerificationState = ledger => {
+    let hasLegacyUnknownHistory = false
+    let legacyHoldoutSnapshot = null
+    if (!Array.isArray(ledger.holdoutHistory)) {
+      if (ledger.holdout && typeof ledger.holdout === 'object') {
+        hasLegacyUnknownHistory = true
+        legacyHoldoutSnapshot = structuredClone(ledger.holdout)
+      }
+      ledger.holdoutHistory = []
+    }
+    if (!ledger.counters || typeof ledger.counters !== 'object') {
+      ledger.counters = { nextExperimentSeq: 1, nextRunSeq: 1, nextHoldoutAttemptSeq: 1 }
+    }
+    if (!Number.isSafeInteger(ledger.counters.nextHoldoutAttemptSeq) || ledger.counters.nextHoldoutAttemptSeq < 1) {
+      ledger.counters.nextHoldoutAttemptSeq = ledger.holdoutHistory.length + 1
+    }
+    if (!ledger.verificationBudget || typeof ledger.verificationBudget !== 'object') {
+      ledger.verificationBudget = {
+        mode: ledger.config?.budget?.verification?.mode ?? 'within_total',
+        caps: {
+          maxHoldoutAttempts: ledger.config?.budget?.verification?.maxHoldoutAttempts ?? null,
+          maxReplayCalls: ledger.config?.budget?.verification?.maxReplayCalls ?? null,
+          maxTotalTokens: ledger.config?.budget?.verification?.maxTotalTokens ?? null,
+          maxCostUsd: ledger.config?.budget?.verification?.maxCostUsd ?? null
+        },
+        settled: { attempts: 0, replayCalls: 0, arms: 0, totalTokens: 0, costUsd: 0 },
+        activeReservations: []
+      }
+    }
+    if (!Array.isArray(ledger.verificationBudget.activeReservations)) {
+      ledger.verificationBudget.activeReservations = []
+    }
+    return { hasLegacyUnknownHistory, legacyHoldoutSnapshot }
+  }
+
+  const buildCandidateEligibility = (ledger, targetCand, targetId) => {
+    const searchExps = (ledger.experiments ?? []).filter(e => e.split === 'search' && e.candidateId === targetId && !e.isCalibration)
+    const canonicalSearchAdmitted = targetCand.status === 'admitted' && targetCand.canonicalEligible !== false
+    const valConfigured = Boolean(ledger.config?.validation)
+    const valExps = (ledger.experiments ?? []).filter(e => e.split === 'validation' && e.candidateId === targetId)
+    const valAdmitted = Boolean(targetCand.validation?.status === 'admitted' || valExps.some(e => e.status === 'admitted'))
+    return {
+      searchEvaluated: searchExps.length > 0 || targetCand.metrics !== null,
+      canonicalSearchAdmitted,
+      validationConfigured: valConfigured,
+      validationEvaluated: valExps.length > 0 || Boolean(targetCand.validation),
+      validationAdmitted: valAdmitted,
+      wasBestCandidateAtVerifyTime: ledger.bestCandidateId === targetId
+    }
+  }
+
   const prepared = withLedgerLock(dir, () => {
     const { ledger } = loadVaultLedger(dir)
+    const { hasLegacyUnknownHistory, legacyHoldoutSnapshot } = ensureVerificationState(ledger)
     if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
     if (ledger.holdoutFreeze) verifyEvalFreeze(ledger.holdoutFreeze)
     if (ledger.sandbox?.requireIsolation && tools?.__isDefaultCliTools && ledger.sandbox.backend !== 'bwrap') {
@@ -3090,7 +3514,84 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
       : null
     if (sessionHoldoutFreeze) verifyEvalFreeze(sessionHoldoutFreeze)
 
+    const vBudget = ledger.verificationBudget
+    const vMode = vBudget.mode ?? 'within_total'
+    const worstReplayCalls = holdout.tasks.length
+    const worstArms = holdout.tasks.length * holdout.repeats * 2
+    const activeModel = targetCandidate.variant?.model ?? ledger.config.seedVariant?.model ?? null
+    const reserveTokens = estimateReservationTokens(ledger, worstArms)
+    const reserveUsd = estimateReservationUsd(ledger, activeModel, worstArms)
+
+    if (vBudget.caps.maxHoldoutAttempts !== null) {
+      const usedAttempts = (vBudget.settled.attempts ?? 0) + vBudget.activeReservations.length
+      if (usedAttempts + 1 > vBudget.caps.maxHoldoutAttempts) {
+        const err = new Error(`Holdout attempt budget exhausted: ${usedAttempts}/${vBudget.caps.maxHoldoutAttempts} attempts used`)
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+    }
+
+    const budgetView = computeBudgetView(ledger)
+    if (vMode === 'within_total') {
+      if (worstReplayCalls > budgetView.remaining.replayCalls) {
+        const err = new Error(
+          `Budget insufficient for holdout verification (mode=within_total): requires ${worstReplayCalls} replay call(s), only ${budgetView.remaining.replayCalls} remaining (cap: ${budgetView.caps.maxReplayCalls})`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+      if (budgetView.caps.maxTotalTokens !== null && (budgetView.remaining.totalTokens <= 0 || reserveTokens > budgetView.remaining.totalTokens)) {
+        const err = new Error(
+          `Token budget insufficient for holdout verification: estimated reservation ${reserveTokens} exceeds remaining ${budgetView.remaining.totalTokens}`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+      if (budgetView.caps.maxCostUsd !== null && (budgetView.remaining.costUsd <= 0 || reserveUsd > budgetView.remaining.costUsd + 1e-12)) {
+        const err = new Error(
+          `Cost budget insufficient for holdout verification: estimated reservation $${reserveUsd.toFixed(6)} exceeds remaining $${budgetView.remaining.costUsd.toFixed(6)}`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+    }
+    const vReservedCalls = vBudget.activeReservations.reduce((s, r) => s + (r.replayCalls ?? 0), 0)
+    const vReservedTokens = vBudget.activeReservations.reduce((s, r) => s + (r.tokens ?? 0), 0)
+    const vReservedUsd = vBudget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
+    if (vBudget.caps.maxReplayCalls !== null) {
+      const vRemCalls = Math.max(0, vBudget.caps.maxReplayCalls - (vBudget.settled.replayCalls ?? 0) - vReservedCalls)
+      if (worstReplayCalls > vRemCalls) {
+        const err = new Error(
+          `Verification budget insufficient: requires ${worstReplayCalls} replay call(s), only ${vRemCalls} remaining (verification cap: ${vBudget.caps.maxReplayCalls})`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+    }
+    if (vBudget.caps.maxTotalTokens !== null) {
+      const vRemTok = Math.max(0, vBudget.caps.maxTotalTokens - (vBudget.settled.totalTokens ?? 0) - vReservedTokens)
+      if (vRemTok <= 0 || reserveTokens > vRemTok) {
+        const err = new Error(
+          `Verification token budget insufficient: estimated ${reserveTokens} exceeds remaining ${vRemTok}`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+    }
+    if (vBudget.caps.maxCostUsd !== null) {
+      const vRemUsd = Math.max(0, vBudget.caps.maxCostUsd - (vBudget.settled.costUsd ?? 0) - vReservedUsd)
+      if (vRemUsd <= 0 || reserveUsd > vRemUsd + 1e-12) {
+        const err = new Error(
+          `Verification cost budget insufficient: estimated $${reserveUsd.toFixed(6)} exceeds remaining $${vRemUsd.toFixed(6)}`
+        )
+        err.code = 'BUDGET_INSUFFICIENT'
+        throw err
+      }
+    }
+
+    const quotaRegistryPath = quotaRegOverride ?? ledger.validationQuota?.quotaRegistryPath ?? ledger.config?.sandbox?.quotaRegistryPath ?? defaultQuotaRegistryPath()
     const maskedSet = new Set(collectLedgerMaskedFiles(ledger))
+    maskedSet.add(resolve(quotaRegistryPath))
     if (typeof holdoutInput === 'string') maskedSet.add(resolve(holdoutInput))
     for (const entry of sessionHoldoutFreeze?.files ?? []) {
       if (entry?.path) maskedSet.add(entry.path)
@@ -3099,8 +3600,97 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
       if (ht?.spec) maskedSet.add(ht.spec)
     }
 
-    const holdoutHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
+    const holdoutDatasetHash = computeHoldoutDatasetHash(holdout)
+    const holdoutProtocolHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
+    const attemptSeq = ledger.counters.nextHoldoutAttemptSeq++
+    const attemptId = `attempt-${String(attemptSeq).padStart(4, '0')}`
+    const reservationId = `vres-${randomUUID()}`
+    const startedAt = new Date().toISOString()
+
+    const reservation = {
+      id: reservationId,
+      attemptId,
+      candidateId: targetId,
+      split: 'holdout',
+      mode: vMode,
+      replayCalls: worstReplayCalls,
+      arms: worstArms,
+      tokens: reserveTokens,
+      usd: reserveUsd,
+      createdAt: startedAt
+    }
+    if (vMode === 'within_total') {
+      ledger.budget.activeReservations.push(reservation)
+    }
+    vBudget.activeReservations.push(reservation)
+
+    const candidateEligibility = buildCandidateEligibility(ledger, targetCandidate, targetId)
+    const priorArchiveAttempts = ledger.holdoutHistory.filter(h => h.holdoutDatasetHash === holdoutDatasetHash).length
+    const registryScopeProject = holdout.project ?? ledger.project ?? null
+    const registryTouch = recordHoldoutDatasetAttemptStart({
+      quotaRegistryPath,
+      project: registryScopeProject,
+      campaign: ledger.campaign,
+      archiveDir: dir,
+      holdoutDatasetHash,
+      attemptId,
+      candidateId: targetId,
+      retryOfAttemptId
+    })
+    const eligibility = classifyHoldoutEligibility({
+      verificationPlan: ledger.verificationPlan ?? null,
+      preRegisteredHoldout: ledger.preRegisteredHoldout ?? null,
+      holdoutDatasetHash,
+      holdoutRepeats: holdout.repeats,
+      candidateId: targetId,
+      candidateEligibility,
+      priorArchiveAttempts,
+      priorRegistryAttempts: registryTouch.priorRegistryAttempts,
+      hasLegacyUnknownHistory,
+      hasProjectScope: Boolean(registryScopeProject)
+    })
+
+    const vaultAttemptDir = join(dir, 'vault', 'holdout', 'attempts', attemptId)
+    const hostAttemptDir = join(dir, 'holdout', 'attempts', attemptId)
+    mkdirSync(vaultAttemptDir, { recursive: true })
+    mkdirSync(hostAttemptDir, { recursive: true })
+    if (process.platform !== 'win32') {
+      try { chmodSync(join(dir, 'vault', 'holdout', 'attempts'), 0o700) } catch { /* ignore */ }
+      try { chmodSync(vaultAttemptDir, 0o700) } catch { /* ignore */ }
+      try { chmodSync(join(dir, 'holdout', 'attempts'), 0o700) } catch { /* ignore */ }
+      try { chmodSync(hostAttemptDir, 0o700) } catch { /* ignore */ }
+    }
+    const preExecAttempt = {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      attemptId,
+      attemptNumber: attemptSeq,
+      candidateId: targetId,
+      baselineId: 'seed (fresh)',
+      status: 'in_progress',
+      verificationMode: vMode,
+      holdoutDatasetHash,
+      holdoutProtocolHash,
+      holdoutHash: holdoutProtocolHash,
+      verificationEligibility: eligibility.classification,
+      verificationEligibilityReasons: eligibility.reasons,
+      candidateEligibility,
+      priorArchiveAttempts,
+      priorRegistryAttempts: registryTouch.priorRegistryAttempts,
+      ...(retryOfAttemptId && { retryOfAttemptId }),
+      startedAt
+    }
+    writeJsonAtomic(join(vaultAttemptDir, 'attempt.json'), preExecAttempt)
+    writeJsonAtomic(join(hostAttemptDir, 'attempt.json'), preExecAttempt)
+    syncLedgerViews(dir, ledger)
+
     return {
+      attemptId,
+      attemptSeq,
+      reservationId,
+      verificationMode: vMode,
+      retryOfAttemptId,
+      startedAt,
       targetId,
       targetCandidate: structuredClone(targetCandidate),
       seedCandidate: structuredClone(seedCandidate),
@@ -3109,7 +3699,16 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         model: ledger.canonicalModelLock?.model ?? seedCandidate.variant?.model ?? ledger.canonicalObservedModel ?? null
       },
       holdout,
-      holdoutHash,
+      holdoutDatasetHash,
+      holdoutHash: holdoutProtocolHash,
+      holdoutProtocolHash,
+      candidateEligibility,
+      eligibility,
+      registryTouch,
+      hasLegacyUnknownHistory,
+      legacyHoldoutSnapshot,
+      vaultAttemptDir,
+      hostAttemptDir,
       sessionHoldoutFreeze,
       evalFreeze: ledger.evalFreeze ?? null,
       holdoutFreeze: ledger.holdoutFreeze ?? null,
@@ -3164,193 +3763,363 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
   let actualTokens = 0
   const pendingArms = []
   const evalResults = []
+  let settled = false
 
-  for (const task of prepared.holdout.tasks) {
-    verifyAllFreezesAndSnapshots()
-    const taskHash = sha256Hex(`holdout:${prepared.targetId}:${task.id}:${Date.now()}`).slice(0, 12)
-    const worktreeMountDir = join(dir, 'wt', `holdout-${taskHash}`)
-    const worktreesDir = join(worktreeMountDir, 'compare')
-    rmSync(worktreesDir, { recursive: true, force: true })
-    mkdirSync(worktreeMountDir, { recursive: true })
-    const vaultTaskDir = join(vaultHoldoutDir, 'tasks', task.id)
-    mkdirSync(vaultTaskDir, { recursive: true })
-
-    const replayReq = {
-      action: 'compare',
-      id: task.sessionId,
-      ...(activeProject !== undefined && { project: activeProject }),
-      ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
-      ...(task.store && { store: task.store }),
-      out: worktreesDir,
-      ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
-      ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
-      ...(task.account !== undefined && { account: task.account }),
-      repeats: prepared.holdout.repeats,
-      variants: [
-        { name: 'baseline', ...seedExecVariant },
-        { name: prepared.targetId, ...targetExecVariant }
-      ]
+  const releaseAndBuildFirst = (ledger, currentSummary) => {
+    ledger.budget.activeReservations = ledger.budget.activeReservations.filter(r => r.id !== prepared.reservationId)
+    if (ledger.verificationBudget?.activeReservations) {
+      ledger.verificationBudget.activeReservations = ledger.verificationBudget.activeReservations.filter(r => r.id !== prepared.reservationId)
     }
-
-    actualReplayCalls += 1
-    let replayCompare
-    try {
-      replayCompare = replayInvoker(replayReq)
-    } catch (err) {
-      verifyAllFreezesAndSnapshots()
-      throw err
+    if (prepared.hasLegacyUnknownHistory) {
+      return {
+        status: 'unknown',
+        unknownLegacyArchive: true,
+        legacySnapshotStatus: prepared.legacyHoldoutSnapshot?.status ?? null,
+        legacyCandidateId: prepared.legacyHoldoutSnapshot?.candidateId ?? null
+      }
     }
-    writeJsonAtomic(join(vaultTaskDir, 'replay-compare.json'), replayCompare)
-
-    verifyAllFreezesAndSnapshots()
-    const evalCompare = evalInvoker({
-      action: 'compare',
-      result: replayCompare,
-      spec: task.spec
-    })
-    writeJsonAtomic(join(vaultTaskDir, 'eval-compare.json'), evalCompare)
-
-    const replayArms = Array.isArray(replayCompare.arms) ? replayCompare.arms : []
-    const evalArms = Array.isArray(evalCompare.arms) ? evalCompare.arms : []
-    actualArms += replayArms.length
-
-    for (let idx = 0; idx < replayArms.length; idx++) {
-      const rArm = replayArms[idx]
-      const armIdKey = rArm?.resultId ?? rArm?.id ?? null
-      const eArm = (armIdKey ? evalArms.find(a => a.resultId === armIdKey) : null) ?? evalArms[idx] ?? null
-      const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
-      const armUsage = rArm?.tree?.usage ?? rArm?.usage ?? null
-      const armTokens = sumTokensFromUsage(armUsage)
-      actualTokens += armTokens
-      const obs = extractObservedModelInfo(rArm, eArm)
-      const reqSource = isBaselineArm ? prepared.seedCandidate.variant : prepared.targetCandidate.variant
-      pendingArms.push({
-        armRole: isBaselineArm ? 'baseline' : 'candidate',
-        taskId: task.id,
-        repeat: rArm?.repeat ?? 1,
-        armUsage,
-        armTokens,
-        armModel: obs.model ?? reqSource?.model ?? null,
-        requestedProvider: reqSource?.provider ?? null,
-        requestedModel: reqSource?.model ?? null,
-        requestedReasoningEffort: reqSource?.reasoningEffort ?? null,
-        observedProvider: obs.provider,
-        observedModel: obs.model,
-        observedReasoningEffort: obs.reasoningEffort,
-        subagentComplete: rArm?.subagents?.accountingComplete !== false
-      })
-    }
-
-    const judgeDelta = computeJudgeDelta(evalCompare, prepared.config.pricing)
-    actualTokens += judgeDelta.tokens
-    evalResults.push({ taskId: task.id, replayCompare, evalCompare })
+    return ledger.holdoutHistory.length > 0 ? ledger.holdoutHistory[0] : currentSummary
   }
 
-  verifyAllFreezesAndSnapshots()
-  const aggInput = evalResults.length === 1
-    ? evalResults[0].evalCompare
-    : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
-  const aggregateResult = evalInvoker({
-    action: 'aggregate',
-    result: aggInput,
-    ...(prepared.holdout.aggregateConfig && { config: prepared.holdout.aggregateConfig })
-  })
-  writeJsonAtomic(join(vaultHoldoutDir, 'eval-aggregate.json'), aggregateResult)
-
-  const modelCheck = evaluateBatchModelConsistency({
-    arms: pendingArms,
-    canonicalModelLock: prepared.canonicalModelLock,
-    isCalibration: false
-  })
-  const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
-
-  const candMetrics = extractCandidateMetrics(aggregateResult, prepared.targetId)
-  const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
-  const aggComp = Array.isArray(aggregateResult.comparisons)
-    ? aggregateResult.comparisons.find(c => c.name === prepared.targetId) ?? null
-    : null
-  const admission = admitCandidate(
-    candMetrics,
-    freshSeedMetrics,
-    aggComp,
-    prepared.holdout.admission,
-    { seedMetrics: freshSeedMetrics }
-  )
-
-  const finalStatus = modelMismatch ? 'rejected' : admission.status
-  const finalReason = modelMismatch
-    ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
-    : admission.reason
-
-  return withLedgerLock(dir, () => {
-    const { ledger } = loadVaultLedger(dir)
-    verifyAllFreezesAndSnapshots()
-
-    ledger.budget.settled.replayCalls += actualReplayCalls
-    ledger.budget.settled.arms += actualArms
-    ledger.budget.settled.totalTokens += actualTokens
-
-    let batchObservedUsd = 0
-    for (const item of pendingArms) {
-      const { armCostUsd } = settleArmCostAndTokens(ledger, item)
-      if (armCostUsd !== null) batchObservedUsd += armCostUsd
-    }
-
-    for (const entry of evalResults) {
-      batchObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
-    }
-
-    const hostHoldoutDir = join(dir, 'holdout', prepared.targetId)
-    mkdirSync(hostHoldoutDir, { recursive: true })
-    const absReportPath = join(hostHoldoutDir, 'verification.json')
-    const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
-    const result = {
+  const writeAttemptsIndex = (ledger, firstAttempt) => {
+    const indexPath = join(dir, 'holdout', 'attempts', 'index.json')
+    writeJsonAtomic(indexPath, {
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/orchestrator',
-      candidateId: prepared.targetId,
-      baselineId: 'seed (fresh)',
-      holdoutHash: prepared.holdoutHash,
-      status: finalStatus,
-      reason: finalReason,
-      taskCount: prepared.holdout.tasks.length,
-      repeats: prepared.holdout.repeats,
-      metrics: candMetrics,
-      baselineMetrics: freshSeedMetrics,
-      aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
-      modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
-      observedModels: modelCheck.observedModels,
-      ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
-      sandboxBackend: ledger.sandbox?.backend ?? 'unsafe_local',
-      isolationLevel: ledger.sandbox?.isolationLevel ?? 'process_untrusted',
-      budgetReceipt: {
-        settledReplayCalls: actualReplayCalls,
-        settledArms: actualArms,
-        settledTokens: actualTokens,
-        observedBatchUsd: Number(batchObservedUsd.toFixed(8))
-      },
-      verifiedAt: new Date().toISOString(),
-      reportPath: relReportPath
-    }
-    const resolvedResult = resolveHoldoutForArchive(dir, result)
-
-    writeJsonAtomic(join(vaultHoldoutDir, 'verification.json'), result)
-    writeJsonAtomic(absReportPath, result)
-    if (outPath) writeJsonAtomic(outPath, resolvedResult)
-
-    ledger.holdout = result
-    syncLedgerViews(dir, ledger)
-    appendArchiveEvent(dir, {
-      event: 'holdout_verified',
-      candidateId: prepared.targetId,
-      baselineId: 'seed (fresh)',
-      holdoutHash: prepared.holdoutHash,
-      status: result.status,
-      taskCount: result.taskCount,
-      repeats: result.repeats,
-      reason: result.reason
+      totalAttempts: ledger.holdoutHistory.length,
+      firstAttempt,
+      attempts: ledger.holdoutHistory
     })
-    return resolvedResult
-  })
+    if (process.platform !== 'win32' && existsSync(indexPath)) {
+      try { chmodSync(indexPath, 0o600) } catch { /* ignore */ }
+    }
+  }
+
+  try {
+    for (const task of prepared.holdout.tasks) {
+      verifyAllFreezesAndSnapshots()
+      const taskHash = sha256Hex(`holdout:${prepared.attemptId}:${prepared.targetId}:${task.id}:${Date.now()}`).slice(0, 12)
+      const worktreeMountDir = join(dir, 'wt', `holdout-${taskHash}`)
+      const worktreesDir = join(worktreeMountDir, 'compare')
+      rmSync(worktreesDir, { recursive: true, force: true })
+      mkdirSync(worktreeMountDir, { recursive: true })
+      const vaultTaskDir = join(prepared.vaultAttemptDir, 'tasks', task.id)
+      const compatTaskDir = join(vaultHoldoutDir, 'tasks', task.id)
+      mkdirSync(vaultTaskDir, { recursive: true })
+      mkdirSync(compatTaskDir, { recursive: true })
+
+      const replayReq = {
+        action: 'compare',
+        id: task.sessionId,
+        ...(activeProject !== undefined && { project: activeProject }),
+        ...(task.at !== undefined ? { at: task.at } : { turn: task.turn }),
+        ...(task.store && { store: task.store }),
+        out: worktreesDir,
+        ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
+        ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
+        ...(task.account !== undefined && { account: task.account }),
+        repeats: prepared.holdout.repeats,
+        variants: [
+          { name: 'baseline', ...seedExecVariant },
+          { name: prepared.targetId, ...targetExecVariant }
+        ]
+      }
+
+      actualReplayCalls += 1
+      let replayCompare
+      try {
+        replayCompare = replayInvoker(replayReq)
+      } catch (err) {
+        verifyAllFreezesAndSnapshots()
+        throw err
+      }
+      writeJsonAtomic(join(vaultTaskDir, 'replay-compare.json'), replayCompare)
+      writeJsonAtomic(join(compatTaskDir, 'replay-compare.json'), replayCompare)
+
+      verifyAllFreezesAndSnapshots()
+      const evalCompare = evalInvoker({
+        action: 'compare',
+        result: replayCompare,
+        spec: task.spec
+      })
+      writeJsonAtomic(join(vaultTaskDir, 'eval-compare.json'), evalCompare)
+      writeJsonAtomic(join(compatTaskDir, 'eval-compare.json'), evalCompare)
+
+      const replayArms = Array.isArray(replayCompare.arms) ? replayCompare.arms : []
+      const evalArms = Array.isArray(evalCompare.arms) ? evalCompare.arms : []
+      actualArms += replayArms.length
+
+      for (let idx = 0; idx < replayArms.length; idx++) {
+        const rArm = replayArms[idx]
+        const armIdKey = rArm?.resultId ?? rArm?.id ?? null
+        const eArm = (armIdKey ? evalArms.find(a => a.resultId === armIdKey) : null) ?? evalArms[idx] ?? null
+        const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
+        const armUsage = rArm?.tree?.usage ?? rArm?.usage ?? null
+        const armTokens = sumTokensFromUsage(armUsage)
+        actualTokens += armTokens
+        const obs = extractObservedModelInfo(rArm, eArm)
+        const reqSource = isBaselineArm ? prepared.seedCandidate.variant : prepared.targetCandidate.variant
+        pendingArms.push({
+          armRole: isBaselineArm ? 'baseline' : 'candidate',
+          taskId: task.id,
+          repeat: rArm?.repeat ?? 1,
+          armUsage,
+          armTokens,
+          armModel: obs.model ?? reqSource?.model ?? null,
+          requestedProvider: reqSource?.provider ?? null,
+          requestedModel: reqSource?.model ?? null,
+          requestedReasoningEffort: reqSource?.reasoningEffort ?? null,
+          observedProvider: obs.provider,
+          observedModel: obs.model,
+          observedReasoningEffort: obs.reasoningEffort,
+          subagentComplete: rArm?.subagents?.accountingComplete !== false
+        })
+      }
+
+      const judgeDelta = computeJudgeDelta(evalCompare, prepared.config.pricing)
+      actualTokens += judgeDelta.tokens
+      evalResults.push({ taskId: task.id, replayCompare, evalCompare })
+    }
+
+    verifyAllFreezesAndSnapshots()
+    const aggInput = evalResults.length === 1
+      ? evalResults[0].evalCompare
+      : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+    const aggregateResult = evalInvoker({
+      action: 'aggregate',
+      result: aggInput,
+      ...(prepared.holdout.aggregateConfig && { config: prepared.holdout.aggregateConfig })
+    })
+    writeJsonAtomic(join(prepared.vaultAttemptDir, 'eval-aggregate.json'), aggregateResult)
+    writeJsonAtomic(join(vaultHoldoutDir, 'eval-aggregate.json'), aggregateResult)
+
+    const modelCheck = evaluateBatchModelConsistency({
+      arms: pendingArms,
+      canonicalModelLock: prepared.canonicalModelLock,
+      isCalibration: false
+    })
+    const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
+
+    const candMetrics = extractCandidateMetrics(aggregateResult, prepared.targetId)
+    const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
+    const aggComp = Array.isArray(aggregateResult.comparisons)
+      ? aggregateResult.comparisons.find(c => c.name === prepared.targetId) ?? null
+      : null
+    const admission = admitCandidate(
+      candMetrics,
+      freshSeedMetrics,
+      aggComp,
+      prepared.holdout.admission,
+      { seedMetrics: freshSeedMetrics }
+    )
+
+    const finalStatus = modelMismatch ? 'rejected' : admission.status
+    const finalReason = modelMismatch
+      ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
+      : admission.reason
+
+    return withLedgerLock(dir, () => {
+      const { ledger } = loadVaultLedger(dir)
+      ensureVerificationState(ledger)
+      verifyAllFreezesAndSnapshots()
+
+      let batchObservedUsd = 0
+      if (prepared.verificationMode === 'within_total') {
+        for (const item of pendingArms) {
+          const { armCostUsd } = settleArmCostAndTokens(ledger, item)
+          if (armCostUsd !== null) batchObservedUsd += armCostUsd
+        }
+        for (const entry of evalResults) {
+          batchObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
+        }
+        ledger.budget.settled.replayCalls += actualReplayCalls
+        ledger.budget.settled.arms += actualArms
+        ledger.budget.settled.totalTokens += actualTokens
+      } else {
+        batchObservedUsd = computeAdditionalHoldoutObservedUsd(ledger.config.pricing, pendingArms, evalResults)
+      }
+      ledger.verificationBudget.settled.attempts += 1
+      ledger.verificationBudget.settled.replayCalls += actualReplayCalls
+      ledger.verificationBudget.settled.arms += actualArms
+      ledger.verificationBudget.settled.totalTokens += actualTokens
+      ledger.verificationBudget.settled.costUsd = Number(((ledger.verificationBudget.settled.costUsd ?? 0) + batchObservedUsd).toFixed(8))
+
+      const verifiedAt = new Date().toISOString()
+      const attemptSummary = {
+        attemptId: prepared.attemptId,
+        attemptNumber: prepared.attemptSeq,
+        candidateId: prepared.targetId,
+        status: finalStatus,
+        verificationMode: prepared.verificationMode,
+        verificationEligibility: prepared.eligibility.classification,
+        verificationEligibilityReasons: prepared.eligibility.reasons,
+        holdoutDatasetHash: prepared.holdoutDatasetHash,
+        holdoutProtocolHash: prepared.holdoutProtocolHash,
+        ...(prepared.retryOfAttemptId && { retryOfAttemptId: prepared.retryOfAttemptId }),
+        verifiedAt,
+        attemptReportPath: `holdout/attempts/${prepared.attemptId}/verification.json`
+      }
+      const firstAttempt = releaseAndBuildFirst(ledger, attemptSummary)
+      ledger.holdoutHistory.push(attemptSummary)
+      const totalArchiveAttempts = ledger.holdoutHistory.length
+      const historyIndexPath = 'holdout/attempts/index.json'
+
+      const hostHoldoutDir = join(dir, 'holdout', prepared.targetId)
+      mkdirSync(hostHoldoutDir, { recursive: true })
+      const absReportPath = join(hostHoldoutDir, 'verification.json')
+      const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
+      const result = {
+        schemaVersion: 1,
+        producer: 'dsh-agent-rsi/orchestrator',
+        candidateId: prepared.targetId,
+        baselineId: 'seed (fresh)',
+        attemptId: prepared.attemptId,
+        attemptNumber: prepared.attemptSeq,
+        totalArchiveHoldoutAttempts: totalArchiveAttempts,
+        datasetAttemptsInRegistry: prepared.registryTouch.totalRegistryAttempts,
+        holdoutDatasetHash: prepared.holdoutDatasetHash,
+        holdoutProtocolHash: prepared.holdoutProtocolHash,
+        holdoutHash: prepared.holdoutProtocolHash,
+        verificationMode: prepared.verificationMode,
+        verificationEligibility: prepared.eligibility.classification,
+        verificationEligibilityReasons: prepared.eligibility.reasons,
+        candidateEligibility: prepared.candidateEligibility,
+        firstAttempt,
+        latestAttempt: attemptSummary,
+        historyIndexPath,
+        ...(prepared.retryOfAttemptId && { retryOfAttemptId: prepared.retryOfAttemptId }),
+        status: finalStatus,
+        reason: finalReason,
+        taskCount: prepared.holdout.tasks.length,
+        repeats: prepared.holdout.repeats,
+        metrics: candMetrics,
+        baselineMetrics: freshSeedMetrics,
+        aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
+        evalVerdict: admission.evalVerdict,
+        admissionDecision: modelMismatch
+          ? { ...admission.admissionDecision, status: 'rejected', modelMismatchOverride: true }
+          : admission.admissionDecision,
+        modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
+        observedModels: modelCheck.observedModels,
+        ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
+        sandboxBackend: ledger.sandbox?.backend ?? 'unsafe_local',
+        isolationLevel: ledger.sandbox?.isolationLevel ?? 'process_untrusted',
+        budgetReceipt: {
+          mode: prepared.verificationMode,
+          settledReplayCalls: actualReplayCalls,
+          settledArms: actualArms,
+          settledTokens: actualTokens,
+          observedBatchUsd: Number(batchObservedUsd.toFixed(8))
+        },
+        verifiedAt,
+        reportPath: relReportPath
+      }
+      const resolvedResult = resolveHoldoutForArchive(dir, result)
+
+      writeJsonAtomic(join(prepared.vaultAttemptDir, 'verification.json'), result)
+      writeJsonAtomic(join(prepared.hostAttemptDir, 'verification.json'), result)
+      writeJsonAtomic(join(prepared.vaultAttemptDir, 'attempt.json'), { ...attemptSummary, completed: true })
+      writeJsonAtomic(join(prepared.hostAttemptDir, 'attempt.json'), { ...attemptSummary, completed: true })
+      writeJsonAtomic(join(vaultHoldoutDir, 'verification.json'), result)
+      writeJsonAtomic(absReportPath, result)
+      if (outPath) writeJsonAtomic(outPath, resolvedResult)
+      writeAttemptsIndex(ledger, firstAttempt)
+
+      ledger.holdout = result
+      syncLedgerViews(dir, ledger)
+      finalizeHoldoutDatasetAttempt({
+        quotaRegistryPath: prepared.registryTouch.quotaRegistryPath,
+        registryKey: prepared.registryTouch.registryKey,
+        attemptId: prepared.attemptId,
+        archiveDir: dir,
+        status: result.status,
+        verificationEligibility: result.verificationEligibility
+      })
+      appendArchiveEvent(dir, {
+        event: 'holdout_verified',
+        attemptId: prepared.attemptId,
+        attemptNumber: prepared.attemptSeq,
+        candidateId: prepared.targetId,
+        baselineId: 'seed (fresh)',
+        holdoutDatasetHash: prepared.holdoutDatasetHash,
+        holdoutHash: prepared.holdoutProtocolHash,
+        verificationEligibility: result.verificationEligibility,
+        status: result.status,
+        taskCount: result.taskCount,
+        repeats: result.repeats,
+        reason: result.reason
+      })
+      settled = true
+      return resolvedResult
+    })
+  } catch (err) {
+    if (!settled) {
+      try {
+        withLedgerLock(dir, () => {
+          const { ledger } = loadVaultLedger(dir)
+          ensureVerificationState(ledger)
+          let batchObservedUsd = 0
+          if (prepared.verificationMode === 'within_total') {
+            for (const item of pendingArms) {
+              const { armCostUsd } = settleArmCostAndTokens(ledger, item)
+              if (armCostUsd !== null) batchObservedUsd += armCostUsd
+            }
+            for (const entry of evalResults) {
+              batchObservedUsd += settleJudgeResourcesAndTokens(ledger, entry.evalCompare)
+            }
+            ledger.budget.settled.replayCalls += actualReplayCalls
+            ledger.budget.settled.arms += actualArms
+            ledger.budget.settled.totalTokens += actualTokens
+          } else {
+            batchObservedUsd = computeAdditionalHoldoutObservedUsd(ledger.config.pricing, pendingArms, evalResults)
+          }
+          ledger.verificationBudget.settled.attempts += 1
+          ledger.verificationBudget.settled.replayCalls += actualReplayCalls
+          ledger.verificationBudget.settled.arms += actualArms
+          ledger.verificationBudget.settled.totalTokens += actualTokens
+          ledger.verificationBudget.settled.costUsd = Number(((ledger.verificationBudget.settled.costUsd ?? 0) + batchObservedUsd).toFixed(8))
+
+          const errSummary = {
+            attemptId: prepared.attemptId,
+            attemptNumber: prepared.attemptSeq,
+            candidateId: prepared.targetId,
+            status: 'error',
+            error: err?.message ?? String(err),
+            verificationMode: prepared.verificationMode,
+            verificationEligibility: prepared.eligibility.classification,
+            holdoutDatasetHash: prepared.holdoutDatasetHash,
+            holdoutProtocolHash: prepared.holdoutProtocolHash,
+            ...(prepared.retryOfAttemptId && { retryOfAttemptId: prepared.retryOfAttemptId }),
+            verifiedAt: new Date().toISOString()
+          }
+          const firstAttempt = releaseAndBuildFirst(ledger, errSummary)
+          ledger.holdoutHistory.push(errSummary)
+          writeJsonAtomic(join(prepared.vaultAttemptDir, 'attempt.json'), errSummary)
+          writeJsonAtomic(join(prepared.hostAttemptDir, 'attempt.json'), errSummary)
+          writeAttemptsIndex(ledger, firstAttempt)
+          syncLedgerViews(dir, ledger)
+          finalizeHoldoutDatasetAttempt({
+            quotaRegistryPath: prepared.registryTouch.quotaRegistryPath,
+            registryKey: prepared.registryTouch.registryKey,
+            attemptId: prepared.attemptId,
+            archiveDir: dir,
+            status: 'error',
+            verificationEligibility: prepared.eligibility.classification
+          })
+          appendArchiveEvent(dir, {
+            event: 'holdout_error',
+            attemptId: prepared.attemptId,
+            candidateId: prepared.targetId,
+            holdoutDatasetHash: prepared.holdoutDatasetHash,
+            error: err?.message ?? String(err)
+          })
+        })
+      } catch {
+        // Preserve original error
+      }
+    }
+    throw err
+  }
 }
 
 export function verifyHoldout(archiveDir, holdoutInput, opts = {}) {

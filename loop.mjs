@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import {
   appendArchiveEvent,
@@ -33,24 +33,83 @@ import {
 } from './config.mjs'
 import {
   buildEvalFreezeManifest,
+  computeHoldoutDatasetHash,
   computeHoldoutHash,
   evaluateMutationBudget,
   materializeHarnessSnapshot,
   verifyEvalFreeze,
   verifyHarnessSnapshot
 } from './harness.mjs'
+import {
+  classifyHoldoutEligibility,
+  consumeOneValidationCall,
+  defaultQuotaRegistryPath,
+  finalizeHoldoutDatasetAttempt,
+  loadOrInitValidationQuota,
+  recordHoldoutDatasetAttemptStart
+} from './quota.mjs'
 
 function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
+function buildEvalVerdictFromComparison(aggregateComparison) {
+  if (!aggregateComparison || typeof aggregateComparison !== 'object') {
+    return {
+      status: null,
+      score: null,
+      explain: null,
+      failedRequiredGates: [],
+      inconclusiveRequiredGates: [],
+      erroredGates: []
+    }
+  }
+  const v = aggregateComparison.verdict ?? {}
+  const gates = Array.isArray(aggregateComparison.gates) ? aggregateComparison.gates : []
+  return {
+    status: v.status ?? null,
+    score: finiteOrNull(v.score),
+    explain: typeof v.explain === 'string' ? v.explain : null,
+    failedRequiredGates: gates.filter(g => g?.required && g?.verdict?.status === 'fail').map(g => g.id),
+    inconclusiveRequiredGates: gates.filter(g => g?.required && g?.verdict?.status === 'inconclusive').map(g => g.id),
+    erroredGates: gates.filter(g => g?.verdict?.status === 'error').map(g => g.id)
+  }
+}
+
+export function sanitizeEvalVerdictForPublic(evalVerdict) {
+  if (!evalVerdict || typeof evalVerdict !== 'object') return null
+  const { explain: _explain, ...rest } = evalVerdict
+  return rest
+}
+
 export function admitCandidate(candidateMetrics, baselineMetrics, aggregateComparison, admissionCfg = {}, { seedMetrics = null } = {}) {
   const mode = admissionCfg.mode ?? 'improve_or_maintain'
   const requireAggregatePass = admissionCfg.requireAggregatePass === true
-  const aggStatus = aggregateComparison?.verdict?.status ?? null
+  const evalVerdict = buildEvalVerdictFromComparison(aggregateComparison)
+  const aggStatus = evalVerdict.status
+  const aggregateGateEnforced = requireAggregatePass || mode === 'pass'
+  const hasRequiredFailure = evalVerdict.failedRequiredGates.length > 0 || (aggStatus === 'fail' && (!aggregateComparison?.gates?.length))
+  const bypassedEvalGates = (!aggregateGateEnforced && hasRequiredFailure)
+    ? (evalVerdict.failedRequiredGates.length > 0 ? evalVerdict.failedRequiredGates : ['aggregate'])
+    : []
+  const finish = (status, reason) => {
+    const nonBlockingEvalFailure = status === 'admitted' && !aggregateGateEnforced && hasRequiredFailure
+    const admissionDecision = {
+      status,
+      mode,
+      requireAggregatePass,
+      aggregateGateEnforced,
+      nonBlockingEvalFailure,
+      bypassedEvalGates,
+      ...(nonBlockingEvalFailure && {
+        advisoryGateWarning: `Admitted under ${mode} while required Eval gate(s) [${bypassedEvalGates.join(', ')}] failed (requireAggregatePass=false).`
+      })
+    }
+    return { status, reason, evalVerdict, admissionDecision }
+  }
 
   if (!candidateMetrics) {
-    return { status: 'inconclusive', reason: 'Missing candidate aggregate metrics.' }
+    return finish('inconclusive', 'Missing candidate aggregate metrics.')
   }
 
   // 1. Operational evaluation error integrity check (before zero-pass / mode checks so errors remain retryable).
@@ -61,17 +120,14 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
     const detail = candErrorCount > maxEvalErrors
       ? `candidate produced ${candErrorCount} error run(s)`
       : `baseline produced ${baseErrorCount} error run(s)`
-    return {
-      status: 'error',
-      reason: `Evaluation ${detail} (> maxEvalErrors ${maxEvalErrors}).`
-    }
+    return finish('error', `Evaluation ${detail} (> maxEvalErrors ${maxEvalErrors}).`)
   }
 
   if (requireAggregatePass) {
-    if (aggStatus === 'error') return { status: 'error', reason: `Aggregate verdict errored: ${aggregateComparison?.verdict?.explain ?? ''}`.trim() }
-    if (aggStatus === 'fail') return { status: 'rejected', reason: `Aggregate verdict failed: ${aggregateComparison?.verdict?.explain ?? ''}`.trim() }
+    if (aggStatus === 'error') return finish('error', `Aggregate verdict errored: ${evalVerdict.explain ?? ''}`.trim())
+    if (aggStatus === 'fail') return finish('rejected', `Aggregate verdict failed: ${evalVerdict.explain ?? ''}`.trim())
   } else if (mode === 'pass' && aggStatus === 'error') {
-    return { status: 'error', reason: 'Aggregate verdict errored.' }
+    return finish('error', 'Aggregate verdict errored.')
   }
 
   const reasons = []
@@ -87,10 +143,10 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
   const csprCheck = finiteOrNull(candidateMetrics.strictPassRate)
   if (admissionCfg.allowZeroPass !== true) {
     if (cprCheck !== null && cprCheck <= 0) {
-      return { status: 'rejected', reason: 'Candidate passRate is 0.000 (zero passing runs; set allowZeroPass: true to override).' }
+      return finish('rejected', 'Candidate passRate is 0.000 (zero passing runs; set allowZeroPass: true to override).')
     }
     if (csprCheck !== null && csprCheck <= 0) {
-      return { status: 'rejected', reason: 'Candidate strictPassRate is 0.000 (zero passing runs; set allowZeroPass: true to override).' }
+      return finish('rejected', 'Candidate strictPassRate is 0.000 (zero passing runs; set allowZeroPass: true to override).')
     }
   }
 
@@ -105,7 +161,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       const unpB = regObj?.unpairedBaselineTasks ?? 0
       const unpT = regObj?.unpairedTreatmentTasks ?? 0
       if (unpB > 0 || unpT > 0) {
-        return { status: 'rejected', reason: `Incomplete task pairs (unpaired baseline=${unpB}, treatment=${unpT}).` }
+        return finish('rejected', `Incomplete task pairs (unpaired baseline=${unpB}, treatment=${unpT}).`)
       }
       hasInconclusive = true
       reasons.push(`incomplete task pairs (excludedTasks=${excl})`)
@@ -121,7 +177,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('inconclusiveRate is N/A')
     } else if (ir > admissionCfg.maxInconclusiveRate) {
-      return { status: 'rejected', reason: `inconclusiveRate ${ir.toFixed(3)} > maxInconclusiveRate ${admissionCfg.maxInconclusiveRate}` }
+      return finish('rejected', `inconclusiveRate ${ir.toFixed(3)} > maxInconclusiveRate ${admissionCfg.maxInconclusiveRate}`)
     }
   }
 
@@ -130,7 +186,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('strictPassRate is N/A')
     } else if (csprCheck < admissionCfg.minStrictPassRate) {
-      return { status: 'rejected', reason: `strictPassRate ${csprCheck.toFixed(3)} < minStrictPassRate ${admissionCfg.minStrictPassRate}` }
+      return finish('rejected', `strictPassRate ${csprCheck.toFixed(3)} < minStrictPassRate ${admissionCfg.minStrictPassRate}`)
     }
   }
 
@@ -141,7 +197,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('regressedCount is N/A')
     } else if (rc > admissionCfg.maxRegressions) {
-      return { status: 'rejected', reason: `regressedCount ${rc} > maxRegressions ${admissionCfg.maxRegressions}` }
+      return finish('rejected', `regressedCount ${rc} > maxRegressions ${admissionCfg.maxRegressions}`)
     }
   }
 
@@ -151,7 +207,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('regressionRate is N/A')
     } else if (rr > admissionCfg.maxRegressionRate) {
-      return { status: 'rejected', reason: `regressionRate ${rr.toFixed(3)} > maxRegressionRate ${admissionCfg.maxRegressionRate}` }
+      return finish('rejected', `regressionRate ${rr.toFixed(3)} > maxRegressionRate ${admissionCfg.maxRegressionRate}`)
     }
   }
 
@@ -161,7 +217,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('strictRegressionRate is N/A')
     } else if (srr > admissionCfg.maxStrictRegressionRate) {
-      return { status: 'rejected', reason: `strictRegressionRate ${srr.toFixed(3)} > maxStrictRegressionRate ${admissionCfg.maxStrictRegressionRate}` }
+      return finish('rejected', `strictRegressionRate ${srr.toFixed(3)} > maxStrictRegressionRate ${admissionCfg.maxStrictRegressionRate}`)
     }
   }
 
@@ -171,7 +227,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('passRate is N/A')
     } else if (cprCheck < admissionCfg.minPassRate) {
-      return { status: 'rejected', reason: `passRate ${cprCheck.toFixed(3)} < minPassRate ${admissionCfg.minPassRate}` }
+      return finish('rejected', `passRate ${cprCheck.toFixed(3)} < minPassRate ${admissionCfg.minPassRate}`)
     }
   }
 
@@ -181,7 +237,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('treeSteps is N/A')
     } else if (ts > admissionCfg.maxTreeSteps) {
-      return { status: 'rejected', reason: `treeSteps ${ts} > maxTreeSteps ${admissionCfg.maxTreeSteps}` }
+      return finish('rejected', `treeSteps ${ts} > maxTreeSteps ${admissionCfg.maxTreeSteps}`)
     }
   }
 
@@ -191,7 +247,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('treeOutputTokens is N/A')
     } else if (to > admissionCfg.maxTreeOutputTokens) {
-      return { status: 'rejected', reason: `treeOutputTokens ${to} > maxTreeOutputTokens ${admissionCfg.maxTreeOutputTokens}` }
+      return finish('rejected', `treeOutputTokens ${to} > maxTreeOutputTokens ${admissionCfg.maxTreeOutputTokens}`)
     }
   }
 
@@ -202,7 +258,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('missing passRate for seed drift check')
     } else if (spr - cprCheck > admissionCfg.maxSeedPassRateDrop + 1e-12) {
-      return { status: 'rejected', reason: `passRate dropped ${(spr - cprCheck).toFixed(3)} from seed ${spr.toFixed(3)} (> maxSeedPassRateDrop ${admissionCfg.maxSeedPassRateDrop})` }
+      return finish('rejected', `passRate dropped ${(spr - cprCheck).toFixed(3)} from seed ${spr.toFixed(3)} (> maxSeedPassRateDrop ${admissionCfg.maxSeedPassRateDrop})`)
     }
   }
 
@@ -213,7 +269,7 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('missing positive seed treeSteps for drift check')
     } else if (cts / sts > admissionCfg.maxSeedTreeStepsRatio + 1e-12) {
-      return { status: 'rejected', reason: `treeSteps ratio ${(cts / sts).toFixed(3)} vs seed ${sts} > maxSeedTreeStepsRatio ${admissionCfg.maxSeedTreeStepsRatio}` }
+      return finish('rejected', `treeSteps ratio ${(cts / sts).toFixed(3)} vs seed ${sts} > maxSeedTreeStepsRatio ${admissionCfg.maxSeedTreeStepsRatio}`)
     }
   }
 
@@ -224,13 +280,13 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('missing positive seed treeOutputTokens for drift check')
     } else if (cto / sto > admissionCfg.maxSeedTreeOutputTokensRatio + 1e-12) {
-      return { status: 'rejected', reason: `treeOutputTokens ratio ${(cto / sto).toFixed(3)} vs seed ${sto} > maxSeedTreeOutputTokensRatio ${admissionCfg.maxSeedTreeOutputTokensRatio}` }
+      return finish('rejected', `treeOutputTokens ratio ${(cto / sto).toFixed(3)} vs seed ${sto} > maxSeedTreeOutputTokensRatio ${admissionCfg.maxSeedTreeOutputTokensRatio}`)
     }
   }
 
   // 7. Primary admission mode.
   if (mode === 'pass') {
-    if (aggStatus === 'fail') return { status: 'rejected', reason: 'Aggregate verdict failed.' }
+    if (aggStatus === 'fail') return finish('rejected', 'Aggregate verdict failed.')
     if (aggStatus !== 'pass') {
       hasInconclusive = true
       reasons.push(`aggregate status is ${aggStatus ?? 'missing'}`)
@@ -241,16 +297,16 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
       hasInconclusive = true
       reasons.push('missing passRate for baseline comparison')
     } else if (cprCheck < bpr) {
-      return { status: 'rejected', reason: `passRate regressed (${cprCheck.toFixed(3)} < baseline ${bpr.toFixed(3)})` }
+      return finish('rejected', `passRate regressed (${cprCheck.toFixed(3)} < baseline ${bpr.toFixed(3)})`)
     }
     const bspr = finiteOrNull(baselineMetrics?.strictPassRate)
     if (csprCheck !== null && bspr !== null && csprCheck < bspr - 1e-12) {
-      return { status: 'rejected', reason: `strictPassRate regressed (${csprCheck.toFixed(3)} < baseline ${bspr.toFixed(3)})` }
+      return finish('rejected', `strictPassRate regressed (${csprCheck.toFixed(3)} < baseline ${bspr.toFixed(3)})`)
     }
   } else if (mode === 'pareto_non_dominated') {
     const rel = compareParetoPair({ metrics: candidateMetrics }, { metrics: baselineMetrics })
     if (rel === 'dominated') {
-      return { status: 'rejected', reason: 'Candidate is Pareto-dominated by baseline.' }
+      return finish('rejected', 'Candidate is Pareto-dominated by baseline.')
     }
     if (rel === 'incomparable') {
       hasInconclusive = true
@@ -261,9 +317,9 @@ export function admitCandidate(candidateMetrics, baselineMetrics, aggregateCompa
   }
 
   if (hasInconclusive) {
-    return { status: 'inconclusive', reason: `Inconclusive: ${reasons.join('; ')}.` }
+    return finish('inconclusive', `Inconclusive: ${reasons.join('; ')}.`)
   }
-  return { status: 'admitted', reason: `Admitted under ${mode}${aggStatus ? ` (aggregate: ${aggStatus})` : ''}.` }
+  return finish('admitted', `Admitted under ${mode}${aggStatus ? ` (aggregate: ${aggStatus})` : ''}.`)
 }
 
 function summarizeCandidatesForProposer(state) {
@@ -441,7 +497,8 @@ function runTaskEvaluation({
   outTaskDir,
   worktreesDir,
   tools,
-  extraFreeze = null
+  extraFreeze = null,
+  chargeBudget = true
 }) {
   checkHarnessSnapshot(archiveDir, baselineCandidate, round)
   checkHarnessSnapshot(archiveDir, candCandidate, round)
@@ -468,7 +525,9 @@ function runTaskEvaluation({
       { name: candidateName, ...candVariant }
     ]
   }
-  state.budgetUsed.replayCalls += 1
+  if (chargeBudget) {
+    state.budgetUsed.replayCalls += 1
+  }
   let replayCompare
   try {
     replayCompare = tools.runReplayJson(replayReq)
@@ -849,7 +908,9 @@ function evaluateCandidate({
         repeats: config.canary.repeats,
         reusedInFull: reuseInFull && promoted,
         metrics: canaryCandMetrics,
-        aggregateVerdict: canaryAggComp?.verdict ?? canaryAggregateResult.verdict ?? null
+        aggregateVerdict: canaryAggComp?.verdict ?? canaryAggregateResult.verdict ?? null,
+        evalVerdict: canaryAdmission.evalVerdict,
+        admissionDecision: canaryAdmission.admissionDecision
       }
       appendArchiveEvent(archiveDir, {
         event: 'canary_completed',
@@ -947,6 +1008,8 @@ function evaluateCandidate({
         record.pairedDelta = computePairedDelta(candMetrics, baseMetrics)
       }
       record.aggregateVerdict = aggComp?.verdict ?? aggregateResult.verdict ?? null
+      record.evalVerdict = admission.evalVerdict
+      record.admissionDecision = admission.admissionDecision
       if (hasTieredGating) record.stage = 'full'
 
       if (config.reports.enabled) {
@@ -974,94 +1037,139 @@ function evaluateCandidate({
       // Stage L3: optional in-loop Validation set (sanitized aggregate metrics only; no task IDs leaked to proposer)
       if (record.status === 'admitted' && config.validation) {
         currentStage = 'validation'
-        const valBaselineCand = config.validation.baselineMode === 'parent'
-          ? parentCandidate
-          : (seedCandidate ?? parentCandidate)
-        const valBaselineExecVariant = resolveExecVariant(valBaselineCand, { archiveDir, round })
-        const valEvalResults = []
-        for (const task of config.validation.tasks) {
-          const entry = runTaskEvaluation({
-            archiveDir,
-            state,
-            config,
-            round,
-            task,
-            candidateName: candidateSpec.name,
-            baselineVariant: valBaselineExecVariant,
-            candVariant: candExecVariant,
-            baselineCandidate: valBaselineCand,
-            candCandidate: record,
-            repeats: config.validation.repeats,
-            outTaskDir: validationTaskDir(archiveDir, candidateSpec.name, task.id),
-            worktreesDir: stageWorktreesDir(archiveDir, 'validation', candidateSpec.name, task.id),
-            tools,
-            extraFreeze: sessionHoldoutFreeze
-          })
-          valEvalResults.push(entry)
-        }
-        const valAggInput = valEvalResults.length === 1
-          ? valEvalResults[0].evalCompare
-          : { tasks: valEvalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
-        const valAggReq = {
-          action: 'aggregate',
-          result: valAggInput,
-          ...(config.validation.aggregateConfig && { config: config.validation.aggregateConfig })
-        }
-        checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
-        const valAggResult = tools.runEvalJson(valAggReq)
-        writeJsonAtomic(join(candDir, 'validation', 'eval-aggregate.json'), valAggResult)
-
-        const valCandMetrics = extractCandidateMetrics(valAggResult, candidateSpec.name)
-        const valBaseMetrics = extractCandidateMetrics(valAggResult, 'baseline')
-        const valAggComp = Array.isArray(valAggResult.comparisons)
-          ? valAggResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
-          : null
-        const valAdmission = admitCandidate(
-          valCandMetrics,
-          valBaseMetrics,
-          valAggComp,
-          config.validation.admission,
-          { seedMetrics: config.validation.baselineMode === 'seed' ? valBaseMetrics : null }
-        )
-        // Expose strictly sanitized aggregate numbers (no task IDs, sessionIds, or raw explain text).
-        const sanitizeValMetrics = m => m
-          ? {
-              passRate: m.passRate,
-              strictPassRate: m.strictPassRate,
-              score: m.score,
-              treeSteps: m.treeSteps,
-              treeOutputTokens: m.treeOutputTokens,
-              regressionRate: m.regressionRate,
-              strictRegressionRate: m.strictRegressionRate
+        let quotaExceeded = false
+        if (state.validationQuota) {
+          try {
+            state.validationQuota = consumeOneValidationCall(state.validationQuota)
+          } catch (qErr) {
+            if (qErr?.code !== 'VALIDATION_QUOTA_EXCEEDED') throw qErr
+            quotaExceeded = true
+            const usedCalls = qErr.usedCalls ?? state.validationQuota.usedCalls ?? 0
+            const maxCalls = qErr.maxCalls ?? state.validationQuota.maxCalls
+            state.validationQuota = {
+              ...state.validationQuota,
+              usedCalls,
+              maxCalls,
+              remainingCalls: 0
             }
-          : null
-        const valCandSanitized = sanitizeValMetrics(valCandMetrics)
-        const valBaseSanitized = sanitizeValMetrics(valBaseMetrics)
-        record.validation = {
-          status: valAdmission.status,
-          baselineMode: config.validation.baselineMode,
-          taskCount: config.validation.tasks.length,
-          repeats: config.validation.repeats,
-          metrics: valCandSanitized,
-          ...(valBaseSanitized !== null && {
-            pairedBaselineMetrics: valBaseSanitized,
-            pairedDelta: computePairedDelta(valCandSanitized, valBaseSanitized)
-          })
+            record.validation = {
+              status: 'quota_exceeded',
+              quotaScope: state.validationQuota.quotaScope ?? 'campaign_local',
+              crossCampaignProtected: state.validationQuota.crossCampaignProtected ?? false,
+              maxCalls,
+              usedCalls,
+              remainingCalls: 0
+            }
+            record.stage = 'validation'
+            record.status = 'inconclusive'
+            record.reason = qErr.message
+            appendArchiveEvent(archiveDir, {
+              event: 'validation_quota_exceeded',
+              round,
+              candidateId: record.id,
+              quotaScope: record.validation.quotaScope,
+              crossCampaignProtected: record.validation.crossCampaignProtected,
+              maxCalls,
+              usedCalls
+            })
+          }
         }
-        record.stage = 'validation'
-        appendArchiveEvent(archiveDir, {
-          event: 'validation_completed',
-          round,
-          candidateId: record.id,
-          status: valAdmission.status,
-          taskCount: config.validation.tasks.length,
-          repeats: config.validation.repeats
-        })
-        if (valAdmission.status !== 'admitted') {
-          record.status = valAdmission.status
-          record.reason = valAdmission.status === 'error'
-            ? 'Validation error: evaluation produced operational error(s).'
-            : `Validation ${valAdmission.status}: aggregate gate did not pass.`
+        if (!quotaExceeded) {
+          const valBaselineCand = config.validation.baselineMode === 'parent'
+            ? parentCandidate
+            : (seedCandidate ?? parentCandidate)
+          const valBaselineExecVariant = resolveExecVariant(valBaselineCand, { archiveDir, round })
+          const valEvalResults = []
+          for (const task of config.validation.tasks) {
+            const entry = runTaskEvaluation({
+              archiveDir,
+              state,
+              config,
+              round,
+              task,
+              candidateName: candidateSpec.name,
+              baselineVariant: valBaselineExecVariant,
+              candVariant: candExecVariant,
+              baselineCandidate: valBaselineCand,
+              candCandidate: record,
+              repeats: config.validation.repeats,
+              outTaskDir: validationTaskDir(archiveDir, candidateSpec.name, task.id),
+              worktreesDir: stageWorktreesDir(archiveDir, 'validation', candidateSpec.name, task.id),
+              tools,
+              extraFreeze: sessionHoldoutFreeze
+            })
+            valEvalResults.push(entry)
+          }
+          const valAggInput = valEvalResults.length === 1
+            ? valEvalResults[0].evalCompare
+            : { tasks: valEvalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+          const valAggReq = {
+            action: 'aggregate',
+            result: valAggInput,
+            ...(config.validation.aggregateConfig && { config: config.validation.aggregateConfig })
+          }
+          checkEvalFreeze(archiveDir, state, round, record.id, sessionHoldoutFreeze)
+          const valAggResult = tools.runEvalJson(valAggReq)
+          writeJsonAtomic(join(candDir, 'validation', 'eval-aggregate.json'), valAggResult)
+
+          const valCandMetrics = extractCandidateMetrics(valAggResult, candidateSpec.name)
+          const valBaseMetrics = extractCandidateMetrics(valAggResult, 'baseline')
+          const valAggComp = Array.isArray(valAggResult.comparisons)
+            ? valAggResult.comparisons.find(c => c.name === candidateSpec.name) ?? null
+            : null
+          const valAdmission = admitCandidate(
+            valCandMetrics,
+            valBaseMetrics,
+            valAggComp,
+            config.validation.admission,
+            { seedMetrics: config.validation.baselineMode === 'seed' ? valBaseMetrics : null }
+          )
+          // Expose strictly sanitized aggregate numbers (no task IDs, sessionIds, or raw explain text).
+          const sanitizeValMetrics = m => m
+            ? {
+                passRate: m.passRate,
+                strictPassRate: m.strictPassRate,
+                score: m.score,
+                treeSteps: m.treeSteps,
+                treeOutputTokens: m.treeOutputTokens,
+                regressionRate: m.regressionRate,
+                strictRegressionRate: m.strictRegressionRate
+              }
+            : null
+          const valCandSanitized = sanitizeValMetrics(valCandMetrics)
+          const valBaseSanitized = sanitizeValMetrics(valBaseMetrics)
+          record.validation = {
+            status: valAdmission.status,
+            baselineMode: config.validation.baselineMode,
+            taskCount: config.validation.tasks.length,
+            repeats: config.validation.repeats,
+            ...(state.validationQuota && {
+              quotaScope: state.validationQuota.quotaScope,
+              crossCampaignProtected: state.validationQuota.crossCampaignProtected
+            }),
+            evalVerdict: sanitizeEvalVerdictForPublic(valAdmission.evalVerdict),
+            admissionDecision: valAdmission.admissionDecision,
+            metrics: valCandSanitized,
+            ...(valBaseSanitized !== null && {
+              pairedBaselineMetrics: valBaseSanitized,
+              pairedDelta: computePairedDelta(valCandSanitized, valBaseSanitized)
+            })
+          }
+          record.stage = 'validation'
+          appendArchiveEvent(archiveDir, {
+            event: 'validation_completed',
+            round,
+            candidateId: record.id,
+            status: valAdmission.status,
+            taskCount: config.validation.tasks.length,
+            repeats: config.validation.repeats
+          })
+          if (valAdmission.status !== 'admitted') {
+            record.status = valAdmission.status
+            record.reason = valAdmission.status === 'error'
+              ? 'Validation error: evaluation produced operational error(s).'
+              : `Validation ${valAdmission.status}: aggregate gate did not pass.`
+          }
         }
       }
 
@@ -1112,9 +1220,85 @@ function evaluateCandidate({
   return { record, evalTampered, harnessTampered }
 }
 
-export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, tools, state: existingState, sessionHoldoutFreeze = null } = {}) {
+function ensureLoopVerificationState(state) {
+  let hasLegacyUnknownHistory = false
+  let legacyHoldoutSnapshot = null
+  if (!Array.isArray(state.holdoutHistory)) {
+    if (state.holdout && typeof state.holdout === 'object') {
+      hasLegacyUnknownHistory = true
+      legacyHoldoutSnapshot = structuredClone(state.holdout)
+    }
+    state.holdoutHistory = []
+  }
+  if (!state.counters || typeof state.counters !== 'object') {
+    state.counters = { nextHoldoutAttemptSeq: state.holdoutHistory.length + 1 }
+  }
+  if (!Number.isSafeInteger(state.counters.nextHoldoutAttemptSeq) || state.counters.nextHoldoutAttemptSeq < 1) {
+    state.counters.nextHoldoutAttemptSeq = state.holdoutHistory.length + 1
+  }
+  if (!state.verificationBudget || typeof state.verificationBudget !== 'object') {
+    const vCfg = state.budgetCaps?.verification ?? {}
+    state.verificationBudget = {
+      mode: vCfg.mode ?? 'within_total',
+      caps: {
+        maxHoldoutAttempts: vCfg.maxHoldoutAttempts ?? null,
+        maxReplayCalls: vCfg.maxReplayCalls ?? null,
+        maxTotalTokens: vCfg.maxTotalTokens ?? null,
+        maxCostUsd: vCfg.maxCostUsd ?? null
+      },
+      settled: { attempts: 0, replayCalls: 0, arms: 0, totalTokens: 0, costUsd: 0 }
+    }
+  }
+  return { hasLegacyUnknownHistory, legacyHoldoutSnapshot }
+}
+
+function canAffordHoldoutBudget(state, taskCount) {
+  const vBudget = state.verificationBudget
+  const vMode = vBudget?.mode ?? state.budgetCaps?.verification?.mode ?? 'within_total'
+  const vCaps = vBudget?.caps ?? {}
+  const vSettled = vBudget?.settled ?? { attempts: 0, replayCalls: 0 }
+
+  if (vCaps.maxHoldoutAttempts !== null && vCaps.maxHoldoutAttempts !== undefined) {
+    if ((vSettled.attempts ?? 0) + 1 > vCaps.maxHoldoutAttempts) {
+      return {
+        ok: false,
+        reason: `Holdout attempt budget exhausted: ${vSettled.attempts ?? 0}/${vCaps.maxHoldoutAttempts} attempts used`
+      }
+    }
+  }
+  if (vMode === 'within_total' && state.budgetCaps?.maxReplayCalls !== undefined && state.budgetCaps?.maxReplayCalls !== null) {
+    const remaining = Math.max(0, state.budgetCaps.maxReplayCalls - (state.budgetUsed?.replayCalls ?? 0))
+    if (taskCount > remaining) {
+      return {
+        ok: false,
+        reason: `Budget insufficient for holdout verification (mode=within_total): requires ${taskCount} replay call(s), only ${remaining} remaining (cap: ${state.budgetCaps.maxReplayCalls})`
+      }
+    }
+  }
+  if (vCaps.maxReplayCalls !== null && vCaps.maxReplayCalls !== undefined) {
+    const vRemCalls = Math.max(0, vCaps.maxReplayCalls - (vSettled.replayCalls ?? 0))
+    if (taskCount > vRemCalls) {
+      return {
+        ok: false,
+        reason: `Verification budget insufficient: requires ${taskCount} replay call(s), only ${vRemCalls} remaining (verification cap: ${vCaps.maxReplayCalls})`
+      }
+    }
+  }
+  return { ok: true, mode: vMode }
+}
+
+export function verifyHoldout(archiveDir, holdoutInput, {
+  candidateId,
+  outPath,
+  retryOfAttemptId = null,
+  quotaRegistryPath: quotaRegOverride = null,
+  tools,
+  state: existingState,
+  sessionHoldoutFreeze = null
+} = {}) {
   const loaded = existingState ? { dir: archiveDir, state: existingState } : loadArchive(archiveDir)
   const { dir, state } = loaded
+  const { hasLegacyUnknownHistory, legacyHoldoutSnapshot } = ensureLoopVerificationState(state)
   const holdout = loadHoldoutConfig(holdoutInput, {
     project: state.project,
     campaignTasks: state.reservedTasks ?? []
@@ -1133,11 +1317,114 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     throw new Error('Archive is missing seed candidate required for Fresh Seed holdout verification')
   }
 
+  const budgetCheck = canAffordHoldoutBudget(state, holdout.tasks.length)
+  if (!budgetCheck.ok) {
+    const err = new Error(budgetCheck.reason)
+    err.code = 'BUDGET_INSUFFICIENT'
+    throw err
+  }
+  const vMode = budgetCheck.mode
+
   const seedExecVariant = resolveExecVariant(seedCandidate, { archiveDir: dir, round: state.round })
   const targetExecVariant = resolveExecVariant(targetCandidate, { archiveDir: dir, round: state.round })
-  const holdoutHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
+  const holdoutDatasetHash = computeHoldoutDatasetHash(holdout)
+  const holdoutProtocolHash = computeHoldoutHash(holdout, { candidate: targetCandidate, seedCandidate })
+  const holdoutHash = holdoutProtocolHash
+
+  const attemptSeq = state.counters.nextHoldoutAttemptSeq++
+  const attemptId = `attempt-${String(attemptSeq).padStart(4, '0')}`
+  const startedAt = new Date().toISOString()
+
+  const quotaRegistryPath = quotaRegOverride ?? state.validationQuota?.quotaRegistryPath ?? defaultQuotaRegistryPath()
+  const registryScopeProject = holdout.project ?? state.project ?? null
+  const candidateEligibility = {
+    searchEvaluated: targetCandidate.metrics !== null,
+    canonicalSearchAdmitted: targetCandidate.status === 'admitted',
+    validationConfigured: Boolean(state.validationQuota || targetCandidate.validation),
+    validationEvaluated: Boolean(targetCandidate.validation),
+    validationAdmitted: targetCandidate.validation?.status === 'admitted',
+    wasBestCandidateAtVerifyTime: state.bestCandidateId === targetId
+  }
+  const priorArchiveAttempts = state.holdoutHistory.filter(h => h.holdoutDatasetHash === holdoutDatasetHash).length
+  const registryTouch = recordHoldoutDatasetAttemptStart({
+    quotaRegistryPath,
+    project: registryScopeProject,
+    campaign: state.campaign,
+    archiveDir: dir,
+    holdoutDatasetHash,
+    attemptId,
+    candidateId: targetId,
+    retryOfAttemptId
+  })
+  const eligibility = classifyHoldoutEligibility({
+    verificationPlan: state.verificationPlan ?? null,
+    preRegisteredHoldout: state.preRegisteredHoldout ?? null,
+    holdoutDatasetHash,
+    holdoutRepeats: holdout.repeats,
+    candidateId: targetId,
+    candidateEligibility,
+    priorArchiveAttempts,
+    priorRegistryAttempts: registryTouch.priorRegistryAttempts,
+    hasLegacyUnknownHistory,
+    hasProjectScope: Boolean(registryScopeProject)
+  })
+
   const holdoutDir = join(dir, 'holdout', targetId)
+  const attemptsRootDir = join(dir, 'holdout', 'attempts')
+  const hostAttemptDir = join(attemptsRootDir, attemptId)
   mkdirSync(holdoutDir, { recursive: true })
+  mkdirSync(hostAttemptDir, { recursive: true })
+  if (process.platform !== 'win32') {
+    try { chmodSync(attemptsRootDir, 0o700) } catch { /* ignore */ }
+    try { chmodSync(hostAttemptDir, 0o700) } catch { /* ignore */ }
+  }
+  const preExecAttempt = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/orchestrator',
+    attemptId,
+    attemptNumber: attemptSeq,
+    candidateId: targetId,
+    baselineId: 'seed (fresh)',
+    status: 'in_progress',
+    verificationMode: vMode,
+    holdoutDatasetHash,
+    holdoutProtocolHash,
+    holdoutHash,
+    verificationEligibility: eligibility.classification,
+    verificationEligibilityReasons: eligibility.reasons,
+    candidateEligibility,
+    priorArchiveAttempts,
+    priorRegistryAttempts: registryTouch.priorRegistryAttempts,
+    ...(retryOfAttemptId && { retryOfAttemptId }),
+    startedAt
+  }
+  writeJsonAtomic(join(hostAttemptDir, 'attempt.json'), preExecAttempt)
+  saveArchiveState(dir, state)
+
+  const writeAttemptsIndex = firstAttempt => {
+    const indexPath = join(attemptsRootDir, 'index.json')
+    writeJsonAtomic(indexPath, {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      totalAttempts: state.holdoutHistory.length,
+      firstAttempt,
+      attempts: state.holdoutHistory
+    })
+    if (process.platform !== 'win32' && existsSync(indexPath)) {
+      try { chmodSync(indexPath, 0o600) } catch { /* ignore */ }
+    }
+  }
+  const computeFirstAttempt = currentSummary => {
+    if (hasLegacyUnknownHistory) {
+      return {
+        status: 'unknown',
+        unknownLegacyArchive: true,
+        legacySnapshotStatus: legacyHoldoutSnapshot?.status ?? null,
+        legacyCandidateId: legacyHoldoutSnapshot?.candidateId ?? null
+      }
+    }
+    return state.holdoutHistory.length > 0 ? state.holdoutHistory[0] : currentSummary
+  }
 
   const pseudoConfig = { project: holdout.project }
   const effectiveHoldoutFreeze = (sessionHoldoutFreeze === null && state.evalFreeze)
@@ -1148,131 +1435,235 @@ export function verifyHoldout(archiveDir, holdoutInput, { candidateId, outPath, 
     : sessionHoldoutFreeze
 
   const evalResults = []
-  for (const task of holdout.tasks) {
-    const entry = runTaskEvaluation({
-      archiveDir: dir,
-      state,
-      config: pseudoConfig,
-      projectOverride: holdout.project,
-      round: state.round,
-      task,
-      candidateName: targetId,
-      baselineVariant: seedExecVariant,
-      candVariant: targetExecVariant,
-      baselineCandidate: seedCandidate,
-      candCandidate: targetCandidate,
-      repeats: holdout.repeats,
-      outTaskDir: holdoutTaskDir(dir, targetId, task.id),
-      worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),
-      tools,
-      extraFreeze: effectiveHoldoutFreeze
-    })
-    evalResults.push(entry)
-  }
-
-  const aggInput = evalResults.length === 1
-    ? evalResults[0].evalCompare
-    : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
-  const aggReq = {
-    action: 'aggregate',
-    result: aggInput,
-    ...(holdout.aggregateConfig && { config: holdout.aggregateConfig })
-  }
-  checkEvalFreeze(dir, state, state.round, targetId, effectiveHoldoutFreeze)
-  const aggregateResult = tools.runEvalJson(aggReq)
-  writeJsonAtomic(join(holdoutDir, 'eval-aggregate.json'), aggregateResult)
-
-  const consistencyArms = []
-  for (const entry of evalResults) {
-    const rArms = Array.isArray(entry.replayCompare?.arms) ? entry.replayCompare.arms : []
-    const eArms = Array.isArray(entry.evalCompare?.arms) ? entry.evalCompare.arms : []
-    for (let i = 0; i < rArms.length; i++) {
-      const rArm = rArms[i]
-      const armIdKey = rArm?.resultId ?? rArm?.id ?? null
-      const eArm = (armIdKey ? eArms.find(a => a.resultId === armIdKey) : null) ?? eArms[i] ?? null
-      const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
-      const reqVar = isBaselineArm ? seedExecVariant : targetExecVariant
-      const obs = extractObservedModelInfo(rArm, eArm)
-      consistencyArms.push({
-        armRole: isBaselineArm ? 'baseline' : 'candidate',
-        taskId: entry.taskId,
-        repeat: rArm?.repeat ?? 1,
-        requestedProvider: reqVar?.provider ?? null,
-        requestedModel: reqVar?.model ?? null,
-        requestedReasoningEffort: reqVar?.reasoningEffort ?? null,
-        observedProvider: obs.provider,
-        observedModel: obs.model,
-        observedReasoningEffort: obs.reasoningEffort
+  let actualReplayCalls = 0
+  let actualArms = 0
+  try {
+    for (const task of holdout.tasks) {
+      actualReplayCalls += 1
+      const entry = runTaskEvaluation({
+        archiveDir: dir,
+        state,
+        config: pseudoConfig,
+        projectOverride: holdout.project,
+        round: state.round,
+        task,
+        candidateName: targetId,
+        baselineVariant: seedExecVariant,
+        candVariant: targetExecVariant,
+        baselineCandidate: seedCandidate,
+        candCandidate: targetCandidate,
+        repeats: holdout.repeats,
+        outTaskDir: join(hostAttemptDir, 'tasks', task.id),
+        worktreesDir: stageWorktreesDir(dir, 'holdout', targetId, task.id),
+        tools,
+        extraFreeze: effectiveHoldoutFreeze,
+        chargeBudget: vMode === 'within_total'
       })
+      actualArms += Array.isArray(entry.replayCompare?.arms) ? entry.replayCompare.arms.length : 0
+      writeJsonAtomic(join(holdoutTaskDir(dir, targetId, task.id), 'replay-compare.json'), entry.replayCompare)
+      writeJsonAtomic(join(holdoutTaskDir(dir, targetId, task.id), 'eval-compare.json'), entry.evalCompare)
+      evalResults.push(entry)
     }
-  }
-  const modelCheck = evaluateBatchModelConsistency({
-    arms: consistencyArms,
-    canonicalModelLock: {
-      provider: seedCandidate.variant?.provider ?? null,
-      model: seedCandidate.variant?.model ?? null
-    },
-    isCalibration: false
-  })
 
-  const candMetrics = extractCandidateMetrics(aggregateResult, targetId)
-  const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
-  const aggComp = Array.isArray(aggregateResult.comparisons)
-    ? aggregateResult.comparisons.find(c => c.name === targetId) ?? null
-    : null
-  // Always evaluate against the Fresh Seed baseline paired on the exact same holdout run.
-  const admission = admitCandidate(candMetrics, freshSeedMetrics, aggComp, holdout.admission, { seedMetrics: freshSeedMetrics })
-  const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
-  const finalStatus = modelMismatch ? 'rejected' : admission.status
-  const finalReason = modelMismatch
-    ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
-    : admission.reason
+    const aggInput = evalResults.length === 1
+      ? evalResults[0].evalCompare
+      : { tasks: evalResults.map(e => ({ ...e.evalCompare, taskId: e.taskId })) }
+    const aggReq = {
+      action: 'aggregate',
+      result: aggInput,
+      ...(holdout.aggregateConfig && { config: holdout.aggregateConfig })
+    }
+    checkEvalFreeze(dir, state, state.round, targetId, effectiveHoldoutFreeze)
+    const aggregateResult = tools.runEvalJson(aggReq)
+    writeJsonAtomic(join(hostAttemptDir, 'eval-aggregate.json'), aggregateResult)
+    writeJsonAtomic(join(holdoutDir, 'eval-aggregate.json'), aggregateResult)
 
-  const absReportPath = join(holdoutDir, 'verification.json')
-  const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
-  const result = {
-    schemaVersion: 1,
-    producer: 'dsh-agent-rsi/orchestrator',
-    candidateId: targetId,
-    baselineId: 'seed (fresh)',
-    holdoutHash,
-    status: finalStatus,
-    reason: finalReason,
-    taskCount: holdout.tasks.length,
-    repeats: holdout.repeats,
-    metrics: candMetrics,
-    baselineMetrics: freshSeedMetrics,
-    aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
-    modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
-    observedModels: modelCheck.observedModels,
-    ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
-    verifiedAt: new Date().toISOString(),
-    reportPath: relReportPath
-  }
-  const resolvedResult = resolveHoldoutForArchive(dir, result)
-  writeJsonAtomic(absReportPath, result)
-  if (outPath) {
-    writeJsonAtomic(outPath, resolvedResult)
-  }
+    const consistencyArms = []
+    for (const entry of evalResults) {
+      const rArms = Array.isArray(entry.replayCompare?.arms) ? entry.replayCompare.arms : []
+      const eArms = Array.isArray(entry.evalCompare?.arms) ? entry.evalCompare.arms : []
+      for (let i = 0; i < rArms.length; i++) {
+        const rArm = rArms[i]
+        const armIdKey = rArm?.resultId ?? rArm?.id ?? null
+        const eArm = (armIdKey ? eArms.find(a => a.resultId === armIdKey) : null) ?? eArms[i] ?? null
+        const isBaselineArm = (rArm.group ?? rArm.name ?? '') === 'baseline'
+        const reqVar = isBaselineArm ? seedExecVariant : targetExecVariant
+        const obs = extractObservedModelInfo(rArm, eArm)
+        consistencyArms.push({
+          armRole: isBaselineArm ? 'baseline' : 'candidate',
+          taskId: entry.taskId,
+          repeat: rArm?.repeat ?? 1,
+          requestedProvider: reqVar?.provider ?? null,
+          requestedModel: reqVar?.model ?? null,
+          requestedReasoningEffort: reqVar?.reasoningEffort ?? null,
+          observedProvider: obs.provider,
+          observedModel: obs.model,
+          observedReasoningEffort: obs.reasoningEffort
+        })
+      }
+    }
+    const modelCheck = evaluateBatchModelConsistency({
+      arms: consistencyArms,
+      canonicalModelLock: {
+        provider: seedCandidate.variant?.provider ?? null,
+        model: seedCandidate.variant?.model ?? null
+      },
+      isCalibration: false
+    })
 
-  state.holdout = result
-  saveArchiveState(dir, state)
-  const summaryPath = join(dir, 'summary.md')
-  writeTextAtomic(summaryPath, renderArchiveSummaryMd(state, { archiveDir: dir, outPath: summaryPath }))
-  appendArchiveEvent(dir, {
-    event: 'holdout_verified',
-    candidateId: targetId,
-    baselineId: 'seed (fresh)',
-    holdoutHash,
-    status: result.status,
-    taskCount: result.taskCount,
-    repeats: result.repeats,
-    reason: result.reason
-  })
-  return resolvedResult
+    const candMetrics = extractCandidateMetrics(aggregateResult, targetId)
+    const freshSeedMetrics = extractCandidateMetrics(aggregateResult, 'baseline')
+    const aggComp = Array.isArray(aggregateResult.comparisons)
+      ? aggregateResult.comparisons.find(c => c.name === targetId) ?? null
+      : null
+    // Always evaluate against the Fresh Seed baseline paired on the exact same holdout run.
+    const admission = admitCandidate(candMetrics, freshSeedMetrics, aggComp, holdout.admission, { seedMetrics: freshSeedMetrics })
+    const modelMismatch = modelCheck.status === 'mismatch' || modelCheck.crossArmModelDrift === true
+    const finalStatus = modelMismatch ? 'rejected' : admission.status
+    const finalReason = modelMismatch
+      ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
+      : admission.reason
+
+    state.verificationBudget.settled.attempts = (state.verificationBudget.settled.attempts ?? 0) + 1
+    state.verificationBudget.settled.replayCalls = (state.verificationBudget.settled.replayCalls ?? 0) + actualReplayCalls
+    state.verificationBudget.settled.arms = (state.verificationBudget.settled.arms ?? 0) + actualArms
+
+    const verifiedAt = new Date().toISOString()
+    const attemptSummary = {
+      attemptId,
+      attemptNumber: attemptSeq,
+      candidateId: targetId,
+      status: finalStatus,
+      verificationMode: vMode,
+      verificationEligibility: eligibility.classification,
+      verificationEligibilityReasons: eligibility.reasons,
+      holdoutDatasetHash,
+      holdoutProtocolHash,
+      ...(retryOfAttemptId && { retryOfAttemptId }),
+      verifiedAt,
+      attemptReportPath: `holdout/attempts/${attemptId}/verification.json`
+    }
+    const firstAttempt = computeFirstAttempt(attemptSummary)
+    state.holdoutHistory.push(attemptSummary)
+    const historyIndexPath = 'holdout/attempts/index.json'
+
+    const absReportPath = join(holdoutDir, 'verification.json')
+    const relReportPath = relative(dir, absReportPath).replaceAll('\\', '/')
+    const result = {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      candidateId: targetId,
+      baselineId: 'seed (fresh)',
+      attemptId,
+      attemptNumber: attemptSeq,
+      totalArchiveHoldoutAttempts: state.holdoutHistory.length,
+      datasetAttemptsInRegistry: registryTouch.totalRegistryAttempts,
+      holdoutDatasetHash,
+      holdoutProtocolHash,
+      holdoutHash,
+      verificationMode: vMode,
+      verificationEligibility: eligibility.classification,
+      verificationEligibilityReasons: eligibility.reasons,
+      candidateEligibility,
+      firstAttempt,
+      latestAttempt: attemptSummary,
+      historyIndexPath,
+      ...(retryOfAttemptId && { retryOfAttemptId }),
+      status: finalStatus,
+      reason: finalReason,
+      taskCount: holdout.tasks.length,
+      repeats: holdout.repeats,
+      metrics: candMetrics,
+      baselineMetrics: freshSeedMetrics,
+      aggregateVerdict: aggComp?.verdict ?? aggregateResult.verdict ?? null,
+      evalVerdict: admission.evalVerdict,
+      admissionDecision: modelMismatch
+        ? { ...admission.admissionDecision, status: 'rejected', modelMismatchOverride: true }
+        : admission.admissionDecision,
+      modelConsistency: modelMismatch ? 'mismatch' : modelCheck.status,
+      observedModels: modelCheck.observedModels,
+      ...(modelCheck.violations.length > 0 && { modelConsistencyViolations: modelCheck.violations }),
+      verifiedAt,
+      reportPath: relReportPath
+    }
+    const resolvedResult = resolveHoldoutForArchive(dir, result)
+    writeJsonAtomic(join(hostAttemptDir, 'verification.json'), result)
+    writeJsonAtomic(join(hostAttemptDir, 'attempt.json'), { ...attemptSummary, completed: true })
+    writeJsonAtomic(absReportPath, result)
+    writeAttemptsIndex(firstAttempt)
+    if (outPath) {
+      writeJsonAtomic(outPath, resolvedResult)
+    }
+
+    state.holdout = result
+    saveArchiveState(dir, state)
+    const summaryPath = join(dir, 'summary.md')
+    writeTextAtomic(summaryPath, renderArchiveSummaryMd(state, { archiveDir: dir, outPath: summaryPath }))
+    finalizeHoldoutDatasetAttempt({
+      quotaRegistryPath: registryTouch.quotaRegistryPath,
+      registryKey: registryTouch.registryKey,
+      attemptId,
+      archiveDir: dir,
+      status: result.status,
+      verificationEligibility: result.verificationEligibility
+    })
+    appendArchiveEvent(dir, {
+      event: 'holdout_verified',
+      attemptId,
+      attemptNumber: attemptSeq,
+      candidateId: targetId,
+      baselineId: 'seed (fresh)',
+      holdoutDatasetHash,
+      holdoutHash,
+      verificationEligibility: result.verificationEligibility,
+      status: result.status,
+      taskCount: result.taskCount,
+      repeats: result.repeats,
+      reason: result.reason
+    })
+    return resolvedResult
+  } catch (err) {
+    state.verificationBudget.settled.attempts = (state.verificationBudget.settled.attempts ?? 0) + 1
+    state.verificationBudget.settled.replayCalls = (state.verificationBudget.settled.replayCalls ?? 0) + actualReplayCalls
+    state.verificationBudget.settled.arms = (state.verificationBudget.settled.arms ?? 0) + actualArms
+    const errSummary = {
+      attemptId,
+      attemptNumber: attemptSeq,
+      candidateId: targetId,
+      status: 'error',
+      error: err?.message ?? String(err),
+      verificationMode: vMode,
+      verificationEligibility: eligibility.classification,
+      holdoutDatasetHash,
+      holdoutProtocolHash,
+      ...(retryOfAttemptId && { retryOfAttemptId }),
+      verifiedAt: new Date().toISOString()
+    }
+    const firstAttempt = computeFirstAttempt(errSummary)
+    state.holdoutHistory.push(errSummary)
+    writeJsonAtomic(join(hostAttemptDir, 'attempt.json'), errSummary)
+    writeAttemptsIndex(firstAttempt)
+    saveArchiveState(dir, state)
+    finalizeHoldoutDatasetAttempt({
+      quotaRegistryPath: registryTouch.quotaRegistryPath,
+      registryKey: registryTouch.registryKey,
+      attemptId,
+      archiveDir: dir,
+      status: 'error',
+      verificationEligibility: eligibility.classification
+    })
+    appendArchiveEvent(dir, {
+      event: 'holdout_error',
+      attemptId,
+      candidateId: targetId,
+      holdoutDatasetHash,
+      error: err?.message ?? String(err)
+    })
+    throw err
+  }
 }
 
-export function runCampaign(loadedConfig, { archiveDir, resume = false, tools }) {
+export function runCampaign(loadedConfig, { archiveDir, resume = false, tools, quotaRegistryPath: quotaRegOverride = null }) {
   const { config, configHash, baseDir } = loadedConfig
   if (config.preflight && typeof tools?.runPreflightCheck !== 'function') {
     throw new Error('Campaign config specifies preflight checks, but tools.runPreflightCheck is not provided')
@@ -1295,6 +1686,34 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
     }))
     saveArchiveState(dir, state)
   }
+
+  state.budgetCaps = config.budget
+  if (!state.verificationPlan && config.verificationPlan) {
+    state.verificationPlan = config.verificationPlan
+  }
+  if (!state.preRegisteredHoldout && config.holdout) {
+    state.preRegisteredHoldout = {
+      holdoutDatasetHash: computeHoldoutDatasetHash(config.holdout),
+      repeats: config.holdout.repeats,
+      targetRule: 'best_admitted'
+    }
+  }
+  if (!Array.isArray(state.holdoutHistory) && !state.holdout) {
+    state.holdoutHistory = []
+  }
+  ensureLoopVerificationState(state)
+
+  const quotaRegistryPath = quotaRegOverride ?? config.sandbox?.quotaRegistryPath ?? defaultQuotaRegistryPath()
+  if (config.validation && !state.validationQuota) {
+    state.validationQuota = loadOrInitValidationQuota({
+      quotaRegistryPath,
+      project: config.project ?? null,
+      campaign: config.campaign,
+      validationCfg: config.validation,
+      configuredMaxCalls: config.budget.maxValidationCalls ?? 5
+    })
+  }
+  saveArchiveState(dir, state)
 
   if (resumed) {
     // Re-verify all materialized snapshots before resuming any search or holdout step.
@@ -1343,7 +1762,9 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
   }
 
   const existingIds = new Set(state.candidates.filter(c => c.status !== 'error').map(c => c.id))
-  const holdoutReserve = config.holdout ? config.holdout.tasks.length : 0
+  const holdoutReserve = (config.holdout && config.budget.verification?.mode !== 'additional')
+    ? config.holdout.tasks.length
+    : 0
   const requiredReplayCalls = maxReplayCallsPerCandidate(config)
   let stopReason = 'completed'
   let budgetExhaustedDimension = null
@@ -1543,10 +1964,12 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
       state.holdout.holdoutHash === expectedHoldoutHash
 
     if (!holdoutMatches) {
-      if (state.budgetUsed.replayCalls + config.holdout.tasks.length <= config.budget.maxReplayCalls) {
+      const holdoutBudgetCheck = canAffordHoldoutBudget(state, config.holdout.tasks.length)
+      if (holdoutBudgetCheck.ok) {
         try {
           verifyHoldout(dir, config.holdout, {
             candidateId: state.bestCandidateId,
+            quotaRegistryPath,
             tools,
             state,
             sessionHoldoutFreeze
@@ -1566,6 +1989,8 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
               candidateId: state.bestCandidateId,
               baselineId: 'seed (fresh)',
               holdoutHash: expectedHoldoutHash,
+              holdoutProtocolHash: expectedHoldoutHash,
+              holdoutDatasetHash: computeHoldoutDatasetHash(config.holdout),
               status: 'error',
               reason: err.message,
               taskCount: config.holdout.tasks.length,
@@ -1592,6 +2017,8 @@ export function runCampaign(loadedConfig, { archiveDir, resume = false, tools })
           candidateId: state.bestCandidateId,
           baselineId: 'seed (fresh)',
           holdoutHash: expectedHoldoutHash,
+          holdoutProtocolHash: expectedHoldoutHash,
+          holdoutDatasetHash: computeHoldoutDatasetHash(config.holdout),
           status: 'unverified',
           reason: 'Holdout changed or unverified, and remaining replayCalls budget is insufficient to re-verify.',
           taskCount: config.holdout.tasks.length,

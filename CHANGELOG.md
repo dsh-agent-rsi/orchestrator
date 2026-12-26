@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `diff-candidates` comparison-scope separation (`DIFF_SCOPES`: `"both" | "contemporaneous" | "historical"`, CLI `--scope` and `--experiment-id`): emits strict same-`experimentId` / distinct-`armRole` `contemporaneousPaired` evidence (zero historical fallback, `no_shared_experiment` and `multiple_distinct_contexts` guards, repeat alignment, unrounded `rawPassRate` deltas) alongside explicit cross-experiment `historicalPooled` (`sourceExperimentIdsA/B`, `contextHashesA/B`, `mixedContexts`, `sampleImbalance`). Legacy `pairedOutcomes` is retained and labeled `legacySemantics: "pooled_public_runs_v04"` (`preferField: "contemporaneousPaired"`).
+- Single-arm vs. pairwise status persistence on `runRecord` (`singleStatus`, `singleScore`, `admissionStatus`, optional `pairwiseStatus`/`opponentBaselineId`, `singleFailedEvaluators`, optional `pairwiseFailedEvaluators`) and enriched `tasks_matrix` cells (`inconclusiveRuns`, `decisiveRuns`, `singlePassRuns`, `singleFailRuns`, `singleDecisiveRuns`, `singlePassRate`, `pairwiseRejectedRuns`, `experimentIds`).
+- Shared Mode A / Mode B quota and Holdout lifecycle module (`quota.mjs`): `QUOTA_SCOPES` (`"project_dataset" | "campaign_local"`), `crossCampaignProtected`, `validation.requireProjectScope` (fail closed when `project` is omitted), `computeHoldoutDatasetHash` (distinct from `holdoutProtocolHash` / legacy `holdoutHash` alias), `VERIFICATION_ELIGIBILITIES`, `VERIFICATION_BUDGET_MODES` (`"within_total" | "additional"`), `VERIFICATION_TARGET_RULES`, top-level `verificationPlan` (excluded from `configHash`), and CLI `--retry-attempt` / `--quota-registry` on `verify`.
+- Host-only append-only Holdout attempt history (`vault/holdout/attempts/<attemptId>/` and `holdout/attempts/<attemptId>/` with `0700` permissions and `holdout/attempts/index.json` with `0600`; never projected into `public/`), `firstAttempt` (flagging pre-v0.5 archives with `unknownLegacyArchive: true`), `latestAttempt`, `datasetAttemptsInRegistry` tracking across candidate switches and copied archives, and pre-execution `candidateEligibility` snapshots.
+- Explicit `evalVerdict` vs. `admissionDecision` separation across Canary, Search, Validation (sanitized without `explain` in `public/`), and Holdout (`modelMismatchOverride: true` when model consistency overrides admission), plus task-level and single-arm metrics in `extractCandidateMetrics` and `Admission note:` lines in `summary.md` when `requireAggregatePass: false` bypasses required Eval gate(s).
+- `readHostLedgerStatusFields` exported from `ledger.mjs` / `index.mjs` and merged into host `status` CLI responses; `ensureBudgetOverageFields` applied in `query --view overview|budget` so legacy archives report `overage.replayCalls` and `overage.candidates` honestly.
+
+### Changed
+- Mode A `runCampaign` now initializes and enforces the shared validation quota via `quota.mjs` (setting `status: "inconclusive"`, `validation.status: "quota_exceeded"` with `0` validation Replay calls when exhausted) and checks `maxReplayCalls` / `budget.verification` before executing Holdout (`runTaskEvaluation` accepts `chargeBudget` so `mode: "additional"` never inflates Search `budgetUsed.replayCalls`).
+- Both Mode B `verifyLedgerHoldout` and Mode A `verifyHoldout` now enforce Holdout budget pre-execution (`BUDGET_INSUFFICIENT`) using atomic 2-phase `Reserve -> Settle` while keeping the canonical 4-bucket `cost.buckets` schema unchanged (tracking Holdout-specific totals in host-only `verificationBudget`).
+
+### Fixed
+- Eliminated cross-experiment Seed contamination in `diff-candidates` default paired comparison output.
+- Fixed anonymous-project validation quota campaigns silently appearing cross-campaign protected (`quotaScope: "campaign_local"`, `crossCampaignProtected: false`).
+- Isolated `orchestrator.test.mjs` `DSH_RSI_QUOTA_REGISTRY` to a per-process temp directory so tests never pollute or collide with host `~/.dsh/rsi-quota-registry.json`.
+
 ## [0.4.1] - 2026-12-24
 
 ### Added

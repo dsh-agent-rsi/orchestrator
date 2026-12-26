@@ -11,6 +11,7 @@ import {
   getLedgerSandboxContext,
   initLedger,
   queryLedger,
+  readHostLedgerStatusFields,
   registerCandidate,
   runEvalStep,
   verifyHoldout
@@ -34,11 +35,11 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   register [--archive <DIR>] --name <ID> [--parent <ID> | --parents <ID1,ID2>] [--hypothesis <TEXT>] [--system <TEXT>] [--prompt <TEXT> | --inject <TEXT>] [--patch <FILE>]
   eval-step [--archive <DIR>] --candidate <ID> [--baseline <ID>] [--split search|validation] [--tasks <T1,T2>] [--repeats N] [--no-merge-prior] [--calibration]
   query [--archive <DIR>] [--view overview|candidates|experiments|runs|tasks_matrix|budget] [--candidates <C1,C2>] [--tasks <T1,T2>] [--context-hash <HASH>] [--comparability canonical_full|subset_paired|insufficient_evidence|incomparable] [--status <STATUS>] [--split search|validation]
-  diff-candidates [--archive <DIR>] --candidate-a <ID> --candidate-b <ID> [--context-hash <HASH>]
+  diff-candidates [--archive <DIR>] --candidate-a <ID> --candidate-b <ID> [--context-hash <HASH>] [--experiment-id <EXP_ID>] [--scope both|contemporaneous|historical]
   export --archive <DIR> --out <DIR> [--candidate <ID>]
   serve --archive <DIR> (--stdio | [--socket <PATH>]) [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   agent-exec --archive <DIR> --command <CMD> [--timeout-ms N] [--sandbox-mode auto|bwrap|container|unsafe_local] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>]
-  verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--retry-attempt <ATTEMPT_ID>] [--quota-registry <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   status --archive <DIR> [--include-internal-errors]
   report --archive <DIR> [--out <FILE>]
   --json     Read one UTF-8 JSON request from stdin. See PROTOCOL.md.
@@ -68,11 +69,11 @@ const ALLOWED_KEYS_BY_ACTION = {
     'action', 'archive', 'view', 'candidateIds', 'taskIds', 'baseContextHash',
     'comparability', 'status', 'split'
   ]),
-  'diff-candidates': new Set(['action', 'archive', 'candidateA', 'candidateB', 'baseContextHash']),
+  'diff-candidates': new Set(['action', 'archive', 'candidateA', 'candidateB', 'baseContextHash', 'experimentId', 'scope']),
   export: new Set(['action', 'archive', 'candidateId', 'candidate', 'outDir', 'out']),
   serve: new Set(['action', 'archive', 'socket', 'stdio', ...TOOL_BIN_KEYS]),
   'agent-exec': new Set(['action', 'archive', 'command', 'timeoutMs', 'sandboxMode', 'env', ...TOOL_BIN_KEYS]),
-  verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'retryAttempt', 'quotaRegistryPath', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
   status: new Set(['action', 'archive', 'includeInternalErrors']),
   report: new Set(['action', 'archive', 'out'])
 }
@@ -154,6 +155,8 @@ export function parseArgs(args) {
       case '--calibration': req.calibration = true; break
       case '--view': req.view = takeValue(rest, arg); break
       case '--context-hash': req.baseContextHash = takeValue(rest, arg); break
+      case '--experiment-id': req.experimentId = takeValue(rest, arg); break
+      case '--scope': req.scope = takeValue(rest, arg); break
       case '--comparability': req.comparability = takeValue(rest, arg); break
       case '--status': req.status = takeValue(rest, arg); break
       case '--workspace-mode': req.workspaceMode = takeValue(rest, arg); break
@@ -162,6 +165,7 @@ export function parseArgs(args) {
       case '--sandbox-mode': req.sandboxMode = takeValue(rest, arg); break
       case '--require-isolation': req.requireIsolation = true; break
       case '--quota-registry': req.quotaRegistryPath = takeValue(rest, arg); break
+      case '--retry-attempt': req.retryAttempt = takeValue(rest, arg); break
       case '--reset-project-validation-quota': req.resetValidationQuota = true; break
       case '--socket': req.socket = takeValue(rest, arg); break
       case '--stdio': req.stdio = true; break
@@ -386,7 +390,9 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
     return diffCandidates(resolve(rawInput.archive), {
       candidateA: rawInput.candidateA,
       candidateB: rawInput.candidateB,
-      baseContextHash: rawInput.baseContextHash ?? null
+      baseContextHash: rawInput.baseContextHash ?? null,
+      experimentId: rawInput.experimentId ?? null,
+      scope: rawInput.scope ?? 'both'
     })
   }
 
@@ -424,6 +430,8 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
     const result = verifyHoldout(resolve(rawInput.archive), rawInput.holdout, {
       candidateId: rawInput.candidate,
       outPath: rawInput.out ? resolve(rawInput.out) : undefined,
+      ...(rawInput.retryAttempt !== undefined && { retryOfAttemptId: rawInput.retryAttempt }),
+      ...(rawInput.quotaRegistryPath !== undefined && { quotaRegistryPath: rawInput.quotaRegistryPath }),
       tools: activeTools,
       rawToolOpts
     })
@@ -436,6 +444,7 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
   if (action === 'status') {
     assertNonEmptyString(rawInput.archive, 'archive')
     const { dir, state } = loadArchive(rawInput.archive)
+    const ledgerFields = readHostLedgerStatusFields(dir)
     return {
       schemaVersion: 1,
       producer: 'dsh-agent-rsi/orchestrator',
@@ -451,6 +460,13 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
       bestCandidateId: state.bestCandidateId,
       frontierIds: state.frontierIds,
       budgetUsed: state.budgetUsed,
+      ...(ledgerFields
+        ? ledgerFields
+        : {
+          ...(state.budget !== undefined && { budget: state.budget }),
+          ...(state.cost !== undefined && { cost: state.cost }),
+          ...(state.validationQuota !== undefined && { validationQuota: state.validationQuota })
+        }),
       candidateCount: state.candidates.length,
       ...(state.holdout !== undefined && { holdout: resolveHoldoutForArchive(dir, state.holdout) }),
       candidates: sanitizeCandidatesForCli(state.candidates, Boolean(rawInput.includeInternalErrors))

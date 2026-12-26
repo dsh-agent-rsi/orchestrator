@@ -48,6 +48,12 @@ const cliPath = join(here, 'cli.mjs')
 const replayCli = resolve(here, '..', 'replay', 'cli.mjs')
 const replayStream = resolve(here, '..', 'replay', 'test-stream.mjs')
 
+const testQuotaDir = mkdtempSync(join(tmpdir(), 'dsh-orch-test-quota-'))
+process.env.DSH_RSI_QUOTA_REGISTRY = join(testQuotaDir, 'rsi-quota-registry.json')
+process.on('exit', () => {
+  try { rmSync(testQuotaDir, { recursive: true, force: true }) } catch { /* ignore */ }
+})
+
 function makeTempDir(prefix = 'dsh-orch-test-') {
   return mkdtempSync(join(tmpdir(), prefix))
 }
@@ -5724,6 +5730,858 @@ test('relocated archives resolve holdout.reportPath and report --out rewrites re
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Batch 1: diff-candidates separates contemporaneousPaired from historicalPooled without cross-experiment seed contamination or fallback', () => {
+  const dir = makeTempDir('dsh-orch-b1-diff-')
+  try {
+    const spec = join(dir, 'eval.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const archiveDir = join(dir, 'lab')
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'batch1-diff',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 10, maxReplayCalls: 30 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'quota.json') }
+    })
+    initLedger(cfg, { archiveDir, workspaceMode: 'ephemeral' })
+    for (const name of ['x', 'y']) registerCandidate(archiveDir, { name, variant: { system: `cand-${name}` } })
+
+    let seq = 0
+    let successes = [1, 2]
+    let omitRepeatOnCand = null
+    let errorRepeatOnCand = null
+    const evalCli = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'eval', 'cli.mjs')
+    const tools = {
+      runReplayJson: req => {
+        const arms = []
+        req.variants.forEach((v, i) => {
+          for (let r = 1; r <= req.repeats; r++) {
+            if (i === 1 && omitRepeatOnCand === r) continue
+            const isErr = i === 1 && errorRepeatOnCand === r
+            const usage = { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 }
+            arms.push({
+              name: `${v.name}-${r}`,
+              group: v.name,
+              repeat: r,
+              id: `arm-${++seq}`,
+              resultId: `res-${seq}`,
+              model: 'm',
+              status: isErr ? 'incomplete' : 'completed',
+              finalText: isErr ? 'ERR' : (r <= successes[i] ? 'OK' : 'NO'),
+              steps: 1,
+              usage,
+              tree: { steps: 1, usage },
+              subagents: { count: 0, accountingComplete: true }
+            })
+          }
+        })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: req.repeats, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+
+    // Round 1: seed 1/3 vs x 2/3 -> +0.333333
+    successes = [1, 2]
+    const e1 = runEvalStep(archiveDir, { candidateId: 'x', repeats: 3 }, { tools })
+    const before = diffCandidates(archiveDir, { candidateA: 'seed', candidateB: 'x' })
+    assert.equal(before.contemporaneousPaired.comparable, true)
+    assert.equal(before.contemporaneousPaired.perTask[0].passRateDelta, 0.333333)
+    assert.equal(before.historicalPooled.perTask[0].passRateDelta, 0.333333)
+
+    // Round 2: seed 4/4 vs y 0/4 (x NOT re-run)
+    successes = [4, 0]
+    runEvalStep(archiveDir, { candidateId: 'y', repeats: 4 }, { tools })
+
+    const after = diffCandidates(archiveDir, { candidateA: 'seed', candidateB: 'x' })
+    const afterCtx = diffCandidates(archiveDir, { candidateA: 'seed', candidateB: 'x', baseContextHash: e1.experiment.evaluationContext.baseContextHash })
+    // Contemporaneous comparison MUST remain +33.33pp despite Y running with seed 4/4!
+    assert.equal(after.contemporaneousPaired.perTask[0].passRateA, 0.333333)
+    assert.equal(after.contemporaneousPaired.perTask[0].passRateB, 0.666667)
+    assert.equal(after.contemporaneousPaired.perTask[0].passRateDelta, 0.333333)
+    assert.deepEqual(after.contemporaneousPaired.sourceExperimentIds, [e1.experiment.id])
+    assert.equal(afterCtx.contemporaneousPaired.perTask[0].passRateDelta, 0.333333)
+    // Historical pooled shows the pooled shift (-4.76pp) transparently with sample imbalance disclosed.
+    assert.equal(after.historicalPooled.perTask[0].passRateA, 0.714286)
+    assert.equal(after.historicalPooled.perTask[0].passRateB, 0.666667)
+    assert.equal(after.historicalPooled.perTask[0].passRateDelta, -0.047619)
+    assert.equal(after.historicalPooled.sampleImbalance, true)
+    // Legacy pairedOutcomes stays labeled as legacy pooled semantics.
+    assert.equal(after.pairedOutcomes.legacySemantics, 'pooled_public_runs_v04')
+    assert.equal(after.pairedOutcomes.preferField, 'contemporaneousPaired')
+
+    // Role swap (x vs seed) negates delta cleanly.
+    const swapped = diffCandidates(archiveDir, { candidateA: 'x', candidateB: 'seed' })
+    assert.equal(swapped.contemporaneousPaired.perTask[0].passRateDelta, -0.333333)
+
+    // Never co-executed candidates (x vs y) MUST NOT fall back to historical data!
+    const xVsY = diffCandidates(archiveDir, { candidateA: 'x', candidateB: 'y' })
+    assert.equal(xVsY.contemporaneousPaired.comparable, false)
+    assert.equal(xVsY.contemporaneousPaired.reason, 'no_shared_experiment')
+    assert.equal(xVsY.contemporaneousPaired.pairedTaskCount, 0)
+
+    // Incremental mergePriorRuns batch on x must not double-count exp-0001 runs.
+    successes = [1, 1]
+    omitRepeatOnCand = 2
+    const e3 = runEvalStep(archiveDir, { candidateId: 'x', repeats: 2, mergePriorRuns: true }, { tools })
+    omitRepeatOnCand = null
+    const mergedDiff = diffCandidates(archiveDir, { candidateA: 'seed', candidateB: 'x' })
+    assert.equal(mergedDiff.contemporaneousPaired.perTask[0].runsA, 5)
+    assert.equal(mergedDiff.contemporaneousPaired.perTask[0].runsB, 4)
+    assert.equal(mergedDiff.contemporaneousPaired.perTask[0].unmatchedRepeatsA, 1)
+    assert.deepEqual(mergedDiff.contemporaneousPaired.sourceExperimentIds, [e1.experiment.id, e3.experiment.id])
+
+    // Explicit --experiment-id isolates a single batch cleanly.
+    const onlyE3 = diffCandidates(archiveDir, { candidateA: 'seed', candidateB: 'x', experimentId: e3.experiment.id })
+    assert.equal(onlyE3.contemporaneousPaired.perTask[0].runsA, 2)
+    assert.equal(onlyE3.contemporaneousPaired.perTask[0].runsB, 1)
+
+    // Pairwise-only rejection preserves singleStatus='pass' separately from admissionStatus='fail'.
+    registerCandidate(archiveDir, { name: 'pw', variant: { system: 'cand-pw' } })
+    const pwTools = {
+      runReplayJson: req => tools.runReplayJson(req),
+      runEvalJson: input => {
+        if (input.action === 'compare') {
+          return {
+            schemaVersion: 1,
+            producer: 'dsh-agent-rsi/eval',
+            action: 'compare',
+            task: 't1',
+            baseline: 'baseline',
+            verdict: { status: 'fail', score: null, explain: 'pairwise rejected' },
+            arms: [
+              { name: 'baseline-1', group: 'baseline', repeat: 1, resultId: input.result.arms[0].resultId, verdict: { status: 'pass', score: 1 }, evaluators: [], resources: {} },
+              { name: 'pw-1', group: 'pw', repeat: 1, resultId: input.result.arms[1].resultId, verdict: { status: 'pass', score: 1 }, evaluators: [], resources: {} }
+            ],
+            comparisons: [
+              {
+                name: 'pw-1',
+                singleVerdict: { status: 'pass', score: 1 },
+                pairwiseVerdict: { status: 'fail', score: 0 },
+                admissionVerdict: { status: 'fail', score: 0 },
+                pairwise: [{ id: 'ab-judge', type: 'external', required: true, verdict: { status: 'fail', score: 0 } }]
+              }
+            ]
+          }
+        }
+        return tools.runEvalJson(input)
+      }
+    }
+    successes = [1, 1]
+    runEvalStep(archiveDir, { candidateId: 'pw', repeats: 1 }, { tools: pwTools })
+    const mat = queryLedger(archiveDir, { view: 'tasks_matrix', candidateIds: ['pw'] })
+    assert.equal(mat.cells[0].passRate, 0)
+    assert.equal(mat.cells[0].singlePassRate, 1)
+    assert.equal(mat.cells[0].pairwiseRejectedRuns, 1)
+
+    // CLI scope flag works cleanly.
+    const cliOnlyContemp = runCli(['diff-candidates', '--archive', archiveDir, '--candidate-a', 'seed', '--candidate-b', 'pw', '--scope', 'contemporaneous'])
+    assert.equal(cliOnlyContemp.status, 0, cliOnlyContemp.stderr)
+    const cliJson = JSON.parse(cliOnlyContemp.stdout)
+    assert.equal(cliJson.historicalPooled, undefined)
+    assert.equal(cliJson.contemporaneousPaired.perTask[0].passRateDelta, -1)
+    assert.equal(cliJson.contemporaneousPaired.perTask[0].singlePassRateDelta, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Batch 2: Mode A/B validation quota parity, quotaScope distinction, and requireProjectScope fail-closed', () => {
+  const dir = makeTempDir('dsh-orch-b2-quota-')
+  try {
+    const spec = join(dir, 'eval.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const valSpec = join(dir, 'val.yaml')
+    writeFileSync(valSpec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const evalCli = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'eval', 'cli.mjs')
+    let valReplayCalls = 0
+    let seq = 0
+    const makeTools = () => ({
+      runReplayJson: req => {
+        if (req.id === 'sv') valReplayCalls += 1
+        const arms = req.variants.map(v => {
+          const usage = { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 }
+          return {
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `arm-${++seq}`,
+            resultId: `res-${seq}`,
+            model: 'm',
+            status: 'completed',
+            finalText: 'OK',
+            steps: 1,
+            usage,
+            tree: { steps: 1, usage },
+            subagents: { count: 0, accountingComplete: true }
+          }
+        })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    })
+
+    // 1. maxValidationCalls: 0 in Mode A -> 0 validation replay calls, status='inconclusive', validation.status='quota_exceeded'
+    const modeAReg = join(dir, 'mode-a-quota.json')
+    const cfgA = loadCampaignConfig({
+      version: 1,
+      campaign: 'mode-a-q0',
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss', turn: 1, spec }],
+      validation: { tasks: [{ id: 'v1', sessionId: 'sv', turn: 1, spec: valSpec }], repeats: 1 },
+      candidates: [{ name: 'c1', variant: { system: 'cand1' } }],
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: 0 }
+    })
+    valReplayCalls = 0
+    const resA = runCampaign(cfgA, { archiveDir: join(dir, 'arch-a'), tools: makeTools(), quotaRegistryPath: modeAReg })
+    assert.equal(valReplayCalls, 0)
+    const c1A = resA.candidates.find(c => c.id === 'c1')
+    assert.equal(c1A.status, 'inconclusive')
+    assert.equal(c1A.stage, 'validation')
+    assert.equal(c1A.validation.status, 'quota_exceeded')
+    assert.equal(c1A.validation.quotaScope, 'campaign_local')
+    assert.equal(c1A.validation.crossCampaignProtected, false)
+    assert.equal(c1A.validation.maxCalls, 0)
+    assert.equal(c1A.validation.usedCalls, 0)
+    assert.equal(c1A.validation.remainingCalls, 0)
+
+    // 2. maxValidationCalls: 0 in Mode B -> VALIDATION_QUOTA_EXCEEDED and 0 validation replay calls
+    const modeBReg = join(dir, 'mode-b-quota.json')
+    const cfgB = loadCampaignConfig({
+      version: 1,
+      campaign: 'mode-b-q0',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss', turn: 1, spec }],
+      validation: { tasks: [{ id: 'v1', sessionId: 'sv', turn: 1, spec: valSpec }], repeats: 1 },
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: 0 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: modeBReg }
+    })
+    const archB = join(dir, 'arch-b')
+    initLedger(cfgB, { archiveDir: archB, workspaceMode: 'ephemeral' })
+    registerCandidate(archB, { name: 'c1', variant: { system: 'cand1' } })
+    valReplayCalls = 0
+    assert.throws(
+      () => runEvalStep(archB, { candidateId: 'c1', split: 'validation', repeats: 1 }, { tools: makeTools() }),
+      err => err?.code === 'VALIDATION_QUOTA_EXCEEDED'
+    )
+    assert.equal(valReplayCalls, 0)
+
+    // 3. requireProjectScope: true without project fails closed at config load
+    assert.throws(
+      () => loadCampaignConfig({
+        version: 1,
+        campaign: 'anon-fail',
+        seedVariant: { system: 'seed', model: 'm' },
+        tasks: [{ id: 's1', sessionId: 'ss', turn: 1, spec }],
+        candidates: [{ name: 'c1', variant: { system: 'cand1' } }],
+        validation: { tasks: [{ id: 'v1', sessionId: 'sv', turn: 1, spec: valSpec }], repeats: 1, requireProjectScope: true },
+        budget: { maxCandidates: 5, maxReplayCalls: 10 }
+      }),
+      /requireProjectScope/i
+    )
+
+    // 4. Anonymous project campaigns alpha(0) -> beta(5) get campaign_local [0, 5]
+    const scopeReg = join(dir, 'scope-quota.json')
+    const initQuotaFor = (project, campaign, maxVal) => {
+      const cfg = loadCampaignConfig({
+        version: 1,
+        ...(project !== undefined && { project }),
+        campaign,
+        autonomous: true,
+        seedVariant: { system: 'seed', model: 'm' },
+        tasks: [{ id: 's1', sessionId: 'ss', turn: 1, spec }],
+        validation: { tasks: [{ id: 'v1', sessionId: 'sv', turn: 1, spec: valSpec }], repeats: 1 },
+        budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: maxVal },
+        sandbox: { mode: 'unsafe_local', quotaRegistryPath: scopeReg }
+      })
+      const aDir = join(dir, `arch-${campaign}`)
+      initLedger(cfg, { archiveDir: aDir, workspaceMode: 'ephemeral' })
+      return JSON.parse(readFileSync(join(aDir, 'public', 'state.json'), 'utf8')).validationQuota
+    }
+    const qAlpha = initQuotaFor(undefined, 'alpha', 0)
+    const qBeta = initQuotaFor(undefined, 'beta', 5)
+    assert.equal(qAlpha.maxCalls, 0)
+    assert.equal(qBeta.maxCalls, 5)
+    assert.equal(qAlpha.quotaScope, 'campaign_local')
+    assert.equal(qBeta.quotaScope, 'campaign_local')
+    assert.equal(qAlpha.crossCampaignProtected, false)
+    assert.equal(qBeta.crossCampaignProtected, false)
+
+    // 5. Shared project campaigns gamma(0) -> delta(5) get project_dataset [0, 0]
+    const qGamma = initQuotaFor('shared-proj', 'gamma', 0)
+    const qDelta = initQuotaFor('shared-proj', 'delta', 5)
+    assert.equal(qGamma.maxCalls, 0)
+    assert.equal(qDelta.maxCalls, 0)
+    assert.equal(qGamma.quotaScope, 'project_dataset')
+    assert.equal(qDelta.quotaScope, 'project_dataset')
+    assert.equal(qGamma.crossCampaignProtected, true)
+    assert.equal(qDelta.crossCampaignProtected, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Batch 2: Holdout enforces verification budget atomically, records append-only attempts & registry reuse, and flags legacy overage/unknown history', () => {
+  const dir = makeTempDir('dsh-orch-b2-holdout-')
+  try {
+    const spec = join(dir, 'eval.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const hSpec = join(dir, 'holdout.yaml')
+    writeFileSync(hSpec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const holdoutObj = {
+      version: 1,
+      project: 'p-holdout',
+      tasks: [{ id: 'h1', sessionId: 'sh1', turn: 1, spec: hSpec }],
+      repeats: 1,
+      admission: { mode: 'pass' }
+    }
+    const evalCli = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'eval', 'cli.mjs')
+    let seq = 0
+    let candOutcome = 'NO'
+    const tools = {
+      runReplayJson: req => {
+        const arms = req.variants.map((v, idx) => {
+          const usage = { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 }
+          return {
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `arm-${++seq}`,
+            resultId: `res-${seq}`,
+            model: 'm',
+            status: 'completed',
+            finalText: idx === 0 ? 'NO' : candOutcome,
+            steps: 1,
+            usage,
+            tree: { steps: 1, usage },
+            subagents: { count: 0, accountingComplete: true }
+          }
+        })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+
+    // 1. Default within_total rejects Holdout pre-exec when maxReplayCalls exhausted
+    const regPath = join(dir, 'holdout-reg.json')
+    const archExhausted = join(dir, 'arch-exhausted')
+    const cfgExhausted = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'exhausted',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 5, maxReplayCalls: 1 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: regPath }
+    })
+    initLedger(cfgExhausted, { archiveDir: archExhausted, workspaceMode: 'ephemeral' })
+    registerCandidate(archExhausted, { name: 'z', variant: { system: 'z' } })
+    runEvalStep(archExhausted, { candidateId: 'z', repeats: 1 }, { tools })
+    assert.throws(
+      () => verifyHoldout(archExhausted, holdoutObj, { candidateId: 'z', tools, quotaRegistryPath: regPath }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+
+    // 2. budget.verification.mode='additional' permits separate pool; tracks append-only attempts & registry reuse across candidates & copied archives
+    const archAdd = join(dir, 'arch-additional')
+    const cfgAdd = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'additional',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: {
+        maxCandidates: 5,
+        maxReplayCalls: 1,
+        verification: { mode: 'additional', maxReplayCalls: 4 }
+      },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: regPath }
+    })
+    initLedger(cfgAdd, { archiveDir: archAdd, workspaceMode: 'ephemeral' })
+    registerCandidate(archAdd, { name: 'z', variant: { system: 'z' } })
+    registerCandidate(archAdd, { name: 'w', variant: { system: 'w' } })
+
+    candOutcome = 'NO'
+    const h1 = verifyHoldout(archAdd, holdoutObj, { candidateId: 'z', tools, quotaRegistryPath: regPath })
+    assert.equal(h1.attemptId, 'attempt-0001')
+    assert.equal(h1.status, 'rejected')
+    assert.equal(h1.verificationEligibility, 'exploratory_unscreened')
+    assert.equal(h1.datasetAttemptsInRegistry, 1)
+    assert.equal(h1.firstAttempt.attemptId, 'attempt-0001')
+    assert.equal(h1.firstAttempt.status, 'rejected')
+
+    candOutcome = 'OK'
+    const h2 = verifyHoldout(archAdd, holdoutObj, { candidateId: 'z', tools, quotaRegistryPath: regPath, retryOfAttemptId: 'attempt-0001' })
+    assert.equal(h2.attemptId, 'attempt-0002')
+    assert.equal(h2.status, 'admitted')
+    assert.equal(h2.verificationEligibility, 'exploratory_unscreened')
+    assert.equal(h2.retryOfAttemptId, 'attempt-0001')
+    assert.equal(h2.datasetAttemptsInRegistry, 2)
+    assert.equal(h2.firstAttempt.attemptId, 'attempt-0001')
+    assert.equal(h2.firstAttempt.status, 'rejected')
+
+    // Candidate switch increments registry counter cleanly
+    const h3 = verifyHoldout(archAdd, holdoutObj, { candidateId: 'w', tools, quotaRegistryPath: regPath })
+    assert.equal(h3.datasetAttemptsInRegistry, 3)
+
+    // Public state MUST NOT expose holdout verdicts, attempts, or verification budget
+    const publicState = JSON.parse(readFileSync(join(archAdd, 'public', 'state.json'), 'utf8'))
+    assert.equal(publicState.holdout, undefined)
+    assert.equal(publicState.holdoutHistory, undefined)
+    assert.equal(publicState.budget?.verification, undefined)
+
+    // Copied archive still sees registry attempts = 4
+    const archCopy = join(dir, 'arch-copy')
+    cpSync(archAdd, archCopy, { recursive: true })
+    const h4 = verifyHoldout(archCopy, holdoutObj, { candidateId: 'w', tools, quotaRegistryPath: regPath })
+    assert.equal(h4.datasetAttemptsInRegistry, 4)
+
+    // 3. Legacy archive with settled=6 > cap=4 reports overage.replayCalls === 2, exceeded: true
+    const legacyLedgerPath = join(archExhausted, 'vault', 'ledger.json')
+    const legacyLedger = JSON.parse(readFileSync(legacyLedgerPath, 'utf8'))
+    legacyLedger.budget.caps.maxReplayCalls = 4
+    legacyLedger.budget.settled.replayCalls = 6
+    writeFileSync(legacyLedgerPath, JSON.stringify(legacyLedger, null, 2), 'utf8')
+    const statusOut = runCli(['status', '--archive', archExhausted])
+    assert.equal(statusOut.status, 0, statusOut.stderr)
+    const statusJson = JSON.parse(statusOut.stdout)
+    assert.equal(statusJson.budget.overage.replayCalls, 2)
+    assert.equal(statusJson.budget.overage.exceeded, true)
+
+    // 4. Legacy archive without holdoutHistory flags firstAttempt.unknownLegacyArchive === true
+    const archLegacyHist = join(dir, 'arch-legacy-hist')
+    const cfgLegacy = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'legacy-hist',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: {
+        maxCandidates: 5,
+        maxReplayCalls: 10,
+        verification: { mode: 'additional', maxReplayCalls: 2 }
+      },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'legacy-reg.json') }
+    })
+    initLedger(cfgLegacy, { archiveDir: archLegacyHist, workspaceMode: 'ephemeral' })
+    registerCandidate(archLegacyHist, { name: 'u', variant: { system: 'u' } })
+    const lPath = join(archLegacyHist, 'vault', 'ledger.json')
+    const lJson = JSON.parse(readFileSync(lPath, 'utf8'))
+    delete lJson.holdoutHistory
+    lJson.holdout = { status: 'rejected', candidateId: 'u' }
+    writeFileSync(lPath, JSON.stringify(lJson, null, 2), 'utf8')
+    const hLegacy = verifyHoldout(archLegacyHist, holdoutObj, { candidateId: 'u', tools, quotaRegistryPath: join(dir, 'legacy-reg.json') })
+    assert.equal(hLegacy.firstAttempt.unknownLegacyArchive, true)
+    assert.equal(hLegacy.verificationEligibility, 'unknown_prior_history')
+
+    // 5. Mode A verifyHoldout enforces maxReplayCalls pre-exec and tracks attempts/index.json in additional mode
+    const modeAReg = join(dir, 'mode-a-h-reg.json')
+    const cfgModeA = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'mode-a-h',
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      candidates: [{ name: 'c1', variant: { system: 'c1' } }],
+      budget: { maxCandidates: 5, maxReplayCalls: 1 }
+    })
+    candOutcome = 'OK'
+    const archModeA = join(dir, 'arch-mode-a-h')
+    runCampaign(cfgModeA, { archiveDir: archModeA, tools, quotaRegistryPath: modeAReg })
+    assert.throws(
+      () => verifyHoldout(archModeA, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: modeAReg }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+
+    const archModeAPass = join(dir, 'arch-mode-a-pass')
+    const cfgModeAPass = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'mode-a-pass',
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      candidates: [{ name: 'c1', variant: { system: 'c1' } }],
+      budget: { maxCandidates: 5, maxReplayCalls: 1, verification: { mode: 'additional', maxReplayCalls: 2 } }
+    })
+    candOutcome = 'OK'
+    runCampaign(cfgModeAPass, { archiveDir: archModeAPass, tools, quotaRegistryPath: modeAReg })
+    const mA1 = verifyHoldout(archModeAPass, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: modeAReg })
+    const mA2 = verifyHoldout(archModeAPass, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: modeAReg })
+    assert.equal(mA1.attemptId, 'attempt-0001')
+    assert.equal(mA2.attemptId, 'attempt-0002')
+    assert.equal(mA2.firstAttempt.attemptId, 'attempt-0001')
+    assert.equal(existsSync(join(archModeAPass, 'holdout', 'attempts', 'index.json')), true)
+    assert.throws(
+      () => verifyHoldout(archModeAPass, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: modeAReg }),
+      err => err?.code === 'BUDGET_INSUFFICIENT'
+    )
+
+    // 6. Search-evaluated candidate on fresh dataset transitions unregistered_first_check -> exploratory_reuse
+    const freshHReg = join(dir, 'fresh-h-reg.json')
+    const archTrans = join(dir, 'arch-trans')
+    const cfgTrans = loadCampaignConfig({
+      version: 1,
+      project: 'p-holdout',
+      campaign: 'trans',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 5, maxReplayCalls: 10, verification: { mode: 'additional', maxReplayCalls: 4 } },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: freshHReg }
+    })
+    initLedger(cfgTrans, { archiveDir: archTrans, workspaceMode: 'ephemeral' })
+    registerCandidate(archTrans, { name: 's_ok', variant: { system: 's_ok' } })
+    runEvalStep(archTrans, { candidateId: 's_ok', repeats: 1 }, { tools })
+    const t1 = verifyHoldout(archTrans, holdoutObj, { candidateId: 's_ok', tools, quotaRegistryPath: freshHReg })
+    const t2 = verifyHoldout(archTrans, holdoutObj, { candidateId: 's_ok', tools, quotaRegistryPath: freshHReg })
+    assert.equal(t1.verificationEligibility, 'unregistered_first_check')
+    assert.equal(t2.verificationEligibility, 'exploratory_reuse')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Batch 3: evalVerdict and admissionDecision stay separate across Search, sanitized Validation, and Holdout', () => {
+  const dir = makeTempDir('dsh-orch-b3-verdict-')
+  try {
+    const spec = join(dir, 'eval.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const valSpec = join(dir, 'val.yaml')
+    writeFileSync(valSpec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const hSpec = join(dir, 'holdout.yaml')
+    writeFileSync(hSpec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    field: finalText\n    equals: OK\n', 'utf8')
+    const aggFailCfg = join(dir, 'agg-fail.yaml')
+    writeFileSync(aggFailCfg, [
+      'version: 1',
+      'reliability_gates:',
+      '  - id: floor',
+      '    unit: task_rule',
+      '    min_wilson_low: 0.99',
+      '    required: true'
+    ].join('\n'), 'utf8')
+    const aggIncCfg = join(dir, 'agg-inc.yaml')
+    writeFileSync(aggIncCfg, [
+      'version: 1',
+      'reliability_gates:',
+      '  - id: need_more',
+      '    unit: task_mean',
+      '    min_tasks: 5',
+      '    min_pass_rate: 0.8',
+      '    required: true'
+    ].join('\n'), 'utf8')
+
+    const evalCli = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'eval', 'cli.mjs')
+    let seq = 0
+    const tools = {
+      runReplayJson: req => {
+        const arms = req.variants.map(v => {
+          const usage = { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 }
+          return {
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `arm-${++seq}`,
+            resultId: `res-${seq}`,
+            model: 'm',
+            status: 'completed',
+            finalText: 'OK',
+            steps: 1,
+            usage,
+            tree: { steps: 1, usage },
+            subagents: { count: 0, accountingComplete: true }
+          }
+        })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+
+    // 1. requireAggregatePass: false + required Eval gate fail -> admitted with explicit nonBlockingEvalFailure across Search, Validation (no explain leak!), and Holdout
+    const reg1 = join(dir, 'reg1.json')
+    const arch1 = join(dir, 'arch1')
+    const cfg1 = loadCampaignConfig({
+      version: 1,
+      project: 'p-b3',
+      campaign: 'b3-nonblock',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss1', turn: 1, spec }],
+      aggregateConfig: aggFailCfg,
+      admission: { mode: 'improve_or_maintain', requireAggregatePass: false },
+      validation: {
+        tasks: [{ id: 'SECRET_VAL_TASK_999', sessionId: 'sv1', turn: 1, spec: valSpec }],
+        repeats: 1,
+        aggregateConfig: aggFailCfg,
+        admission: { mode: 'improve_or_maintain', requireAggregatePass: false }
+      },
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: 2, verification: { mode: 'additional', maxReplayCalls: 2 } },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: reg1 }
+    })
+    initLedger(cfg1, { archiveDir: arch1, workspaceMode: 'ephemeral' })
+    registerCandidate(arch1, { name: 'c1', variant: { system: 'c1' } })
+
+    const sStep = runEvalStep(arch1, { candidateId: 'c1', repeats: 1 }, { tools })
+    assert.equal(sStep.experiment.status, 'admitted')
+    assert.equal(sStep.experiment.evalVerdict.status, 'fail')
+    assert.deepEqual(sStep.experiment.evalVerdict.failedRequiredGates, ['floor'])
+    assert.equal(sStep.experiment.admissionDecision.aggregateGateEnforced, false)
+    assert.equal(sStep.experiment.admissionDecision.nonBlockingEvalFailure, true)
+    assert.deepEqual(sStep.experiment.admissionDecision.bypassedEvalGates, ['floor'])
+
+    const vStep = runEvalStep(arch1, { candidateId: 'c1', split: 'validation', repeats: 1 }, { tools })
+    assert.equal(vStep.experiment.status, 'admitted')
+    assert.equal(vStep.experiment.evalVerdict.status, 'fail')
+    assert.equal(vStep.experiment.evalVerdict.explain, undefined)
+    assert.deepEqual(vStep.experiment.evalVerdict.failedRequiredGates, ['floor'])
+    assert.equal(vStep.experiment.admissionDecision.nonBlockingEvalFailure, true)
+    const pubStateStr = readFileSync(join(arch1, 'public', 'state.json'), 'utf8')
+    assert.equal(pubStateStr.includes('SECRET_VAL_TASK_999'), false)
+    const vaultValExp = JSON.parse(readFileSync(join(arch1, 'vault', 'experiments', vStep.experiment.id, 'experiment.json'), 'utf8'))
+    assert.equal(typeof vaultValExp.evalVerdict.explain, 'string')
+
+    const hRes = verifyHoldout(arch1, {
+      version: 1,
+      project: 'p-b3',
+      tasks: [{ id: 'h1', sessionId: 'sh1', turn: 1, spec: hSpec }],
+      repeats: 1,
+      aggregateConfig: aggFailCfg,
+      admission: { mode: 'improve_or_maintain', requireAggregatePass: false }
+    }, { candidateId: 'c1', tools, quotaRegistryPath: reg1 })
+    assert.equal(hRes.status, 'admitted')
+    assert.equal(hRes.evalVerdict.status, 'fail')
+    assert.equal(hRes.admissionDecision.nonBlockingEvalFailure, true)
+    const summaryMd = readFileSync(join(arch1, 'summary.md'), 'utf8')
+    assert.match(summaryMd, /Admission note:.*requireAggregatePass.*floor/i)
+
+    // 2. requireAggregatePass: true + required Eval gate fail -> rejected
+    const arch2 = join(dir, 'arch2')
+    const cfg2 = loadCampaignConfig({
+      version: 1,
+      project: 'p-b3',
+      campaign: 'b3-strict-fail',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss1', turn: 1, spec }],
+      aggregateConfig: aggFailCfg,
+      admission: { mode: 'improve_or_maintain', requireAggregatePass: true },
+      budget: { maxCandidates: 5, maxReplayCalls: 10 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'reg2.json') }
+    })
+    initLedger(cfg2, { archiveDir: arch2, workspaceMode: 'ephemeral' })
+    registerCandidate(arch2, { name: 'c1', variant: { system: 'c1' } })
+    const sFail = runEvalStep(arch2, { candidateId: 'c1', repeats: 1 }, { tools })
+    assert.equal(sFail.experiment.status, 'rejected')
+    assert.equal(sFail.experiment.evalVerdict.status, 'fail')
+    assert.equal(sFail.experiment.admissionDecision.aggregateGateEnforced, true)
+    assert.equal(sFail.experiment.admissionDecision.nonBlockingEvalFailure, false)
+
+    // 3. requireAggregatePass: true + required Eval gate inconclusive -> inconclusive (never admitted)
+    const arch3 = join(dir, 'arch3')
+    const cfg3 = loadCampaignConfig({
+      version: 1,
+      project: 'p-b3',
+      campaign: 'b3-strict-inc',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss1', turn: 1, spec }],
+      aggregateConfig: aggIncCfg,
+      admission: { mode: 'improve_or_maintain', requireAggregatePass: true },
+      budget: { maxCandidates: 5, maxReplayCalls: 10 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: join(dir, 'reg3.json') }
+    })
+    initLedger(cfg3, { archiveDir: arch3, workspaceMode: 'ephemeral' })
+    registerCandidate(arch3, { name: 'c1', variant: { system: 'c1' } })
+    const sInc = runEvalStep(arch3, { candidateId: 'c1', repeats: 1 }, { tools })
+    assert.equal(sInc.experiment.status, 'inconclusive')
+    assert.equal(sInc.experiment.evalVerdict.status, 'inconclusive')
+    assert.deepEqual(sInc.experiment.evalVerdict.inconclusiveRequiredGates, ['need_more'])
+    assert.equal(sInc.experiment.admissionDecision.status, 'inconclusive')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('regression (review): resetValidationQuota clears stale legacyQuotaKey, mode=additional isolates cost.buckets, and planned Holdout enforces plan conformance', async () => {
+  const { createHash } = await import('node:crypto')
+  const {
+    classifyHoldoutEligibility,
+    computeValidationDatasetHash,
+    consumeOneValidationCall,
+    loadOrInitValidationQuota
+  } = await import('./quota.mjs')
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orch-review-reg-'))
+  try {
+    // 1. Stale legacyQuotaKey must be deleted when resetValidationQuota is true
+    const regPath = join(dir, 'reg.json')
+    const valTasks = [{ id: 'v1', sessionId: 'vs1', turn: 1, spec: join(dir, 'spec.yaml') }]
+    const spec = join(dir, 'spec.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    required: true\n    field: finalText\n    equals: OK\n', 'utf8')
+    const valCfg = { tasks: valTasks }
+    const valHash = computeValidationDatasetHash(valCfg)
+    const legacyKey = createHash('sha256').update(`p-reset:${valHash}`).digest('hex')
+    writeFileSync(regPath, JSON.stringify({
+      schemaVersion: 1,
+      quotas: {
+        [legacyKey]: { quotaKey: legacyKey, projectKey: 'p-reset', validationDatasetHash: valHash, maxCalls: 5, usedCalls: 5, updatedAt: new Date().toISOString() }
+      },
+      holdoutDatasets: {}
+    }, null, 2), 'utf8')
+    const qAfterReset = loadOrInitValidationQuota({
+      quotaRegistryPath: regPath,
+      project: 'p-reset',
+      validationCfg: valCfg,
+      configuredMaxCalls: 5,
+      resetValidationQuota: true
+    })
+    assert.equal(qAfterReset.usedCalls, 0)
+    const consumed = consumeOneValidationCall(qAfterReset)
+    assert.equal(consumed.usedCalls, 1)
+    assert.equal(consumed.remainingCalls, 4)
+
+    // 2. budget.verification.mode='additional' must NOT pollute Search cost.buckets, budget.overage, or public/state.json
+    const arch = join(dir, 'arch-add-iso')
+    const holdoutObj = {
+      version: 1,
+      project: 'p-add-iso',
+      tasks: [{ id: 'h1', sessionId: 'hs1', turn: 1, spec }],
+      repeats: 1,
+      admission: { mode: 'pass', requireAggregatePass: true }
+    }
+    const cfg = loadCampaignConfig({
+      version: 1,
+      project: 'p-add-iso',
+      campaign: 'add-iso',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss1', turn: 1, spec }],
+      pricing: { m: { input_miss: 1000, output: 1000 } },
+      budget: {
+        maxCandidates: 5,
+        maxReplayCalls: 4,
+        maxCostUsd: 0.05,
+        verification: { mode: 'additional', maxReplayCalls: 4, maxCostUsd: 5.0 }
+      },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: regPath }
+    })
+    initLedger(cfg, { archiveDir: arch, workspaceMode: 'ephemeral' })
+    registerCandidate(arch, { name: 'c1', variant: { system: 'c1' } })
+    const evalCli = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'eval', 'cli.mjs')
+    let seq = 0
+    const tools = {
+      runReplayJson: req => {
+        const arms = req.variants.map(v => {
+          const usage = { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, reasoningTokens: 0 }
+          return {
+            name: `${v.name}-1`,
+            group: v.name,
+            repeat: 1,
+            id: `arm-${++seq}`,
+            resultId: `res-${seq}`,
+            model: 'm',
+            status: 'completed',
+            finalText: 'OK',
+            steps: 1,
+            usage,
+            tree: { steps: 1, usage },
+            subagents: { count: 0, accountingComplete: true }
+          }
+        })
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+    verifyHoldout(arch, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: regPath })
+    const pub = JSON.parse(readFileSync(join(arch, 'public', 'state.json'), 'utf8'))
+    assert.equal(pub.cost.buckets.baseline.replayArms, 0)
+    assert.equal(pub.cost.buckets.subjectCandidate.replayArms, 0)
+    assert.equal(pub.cost.totals.observedFloorUsd, 0)
+    assert.equal(pub.budget.overage.exceeded, false)
+    assert.equal(pub.budget.overage.costUsd, 0)
+    const ledger = JSON.parse(readFileSync(join(arch, 'vault', 'ledger.json'), 'utf8'))
+    assert.equal(ledger.verificationBudget.settled.attempts, 1)
+    assert.equal(ledger.verificationBudget.settled.arms, 2)
+    assert.ok(ledger.verificationBudget.settled.costUsd > 0.35, `expected Holdout cost > 0.35, got ${ledger.verificationBudget.settled.costUsd}`)
+
+    // 3. classifyHoldoutEligibility must enforce verificationPlan target/repeat/admission checks on planned checks
+    const plan = {
+      holdoutDatasetHash: 'sha256:hd1',
+      targetRule: 'explicit_candidate',
+      candidateId: 'planned-cand',
+      repeats: 3,
+      maxPlannedChecks: 2,
+      requireSearchAdmitted: true
+    }
+    const baseArgs = {
+      verificationPlan: plan,
+      holdoutDatasetHash: 'sha256:hd1',
+      priorArchiveAttempts: 1,
+      priorRegistryAttempts: 1,
+      hasProjectScope: true
+    }
+    const badRepeats = classifyHoldoutEligibility({
+      ...baseArgs,
+      holdoutRepeats: 1,
+      candidateId: 'planned-cand',
+      candidateEligibility: { searchEvaluated: true, canonicalSearchAdmitted: true }
+    })
+    assert.equal(badRepeats.classification, 'exploratory_reuse')
+
+    const badTarget = classifyHoldoutEligibility({
+      ...baseArgs,
+      holdoutRepeats: 3,
+      candidateId: 'wrong-cand',
+      candidateEligibility: { searchEvaluated: true, canonicalSearchAdmitted: true }
+    })
+    assert.equal(badTarget.classification, 'exploratory_reuse')
+
+    const badAdmission = classifyHoldoutEligibility({
+      ...baseArgs,
+      holdoutRepeats: 3,
+      candidateId: 'planned-cand',
+      candidateEligibility: { searchEvaluated: true, canonicalSearchAdmitted: false }
+    })
+    assert.equal(badAdmission.classification, 'exploratory_unscreened')
+
+    const validPlanned = classifyHoldoutEligibility({
+      ...baseArgs,
+      holdoutRepeats: 3,
+      candidateId: 'planned-cand',
+      candidateEligibility: { searchEvaluated: true, canonicalSearchAdmitted: true }
+    })
+    assert.equal(validPlanned.classification, 'pre_registered_planned_check')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
 
 
 

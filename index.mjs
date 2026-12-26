@@ -9,6 +9,7 @@ export {
   CANDIDATE_STATUSES,
   COMPARABILITY_LEVELS,
   COST_COVERAGES,
+  DIFF_SCOPES,
   EXECUTION_MODES,
   EXPERIMENT_SPLITS,
   ISOLATION_LEVELS,
@@ -24,6 +25,8 @@ export {
   TARGET_MODES,
   USAGE_TOKEN_FIELDS,
   VARIANT_FIELDS,
+  VERIFICATION_BUDGET_MODES,
+  VERIFICATION_TARGET_RULES,
   WORKSPACE_MODES,
   computeUsageCostUsd,
   evaluateArmModelConsistency,
@@ -42,6 +45,7 @@ export {
 } from './config.mjs'
 export {
   buildEvalFreezeManifest,
+  computeHoldoutDatasetHash,
   computeHoldoutHash,
   countLineAndCharDiff,
   diffCandidateSnapshots,
@@ -50,6 +54,14 @@ export {
   verifyEvalFreeze,
   verifyHarnessSnapshot
 } from './harness.mjs'
+export {
+  QUOTA_SCOPES,
+  VERIFICATION_ELIGIBILITIES,
+  computeValidationDatasetHash,
+  consumeOneValidationCall,
+  defaultQuotaRegistryPath,
+  loadOrInitValidationQuota
+} from './quota.mjs'
 export { createDefaultTools, resolveToolBins, runEvalJson, runPreflightCheck, runProposer, runReader, runReplayJson } from './tools.mjs'
 export {
   compareParetoPair,
@@ -72,6 +84,7 @@ export {
   getLedgerSandboxContext,
   initLedger,
   queryLedger,
+  readHostLedgerStatusFields,
   registerCandidate,
   runEvalStep,
   verifyHoldout,

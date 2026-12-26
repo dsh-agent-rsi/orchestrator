@@ -18,6 +18,7 @@
     "discover.mjs",
     "loop.mjs",
     "ledger.mjs",
+    "quota.mjs",
     "sandbox.mjs",
     "assets/",
     "LICENSE",

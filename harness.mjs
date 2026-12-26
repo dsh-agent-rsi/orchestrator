@@ -1162,6 +1162,28 @@ export function computeHoldoutHash(holdout, { candidate = null, seedCandidate = 
   })
 }
 
+export function computeHoldoutDatasetHash(holdout) {
+  const evalFiles = collectHoldoutEvalFiles(holdout)
+  const evalFilesHash = sha256Hex(
+    Buffer.from(JSON.stringify(evalFiles.map(e => ({ path: e.path, sha256: e.sha256 ?? null, missing: Boolean(e.missing) }))))
+  )
+  const normalizedTasks = [...(holdout.tasks ?? [])]
+    .map(t => ({
+      id: t.id,
+      sessionId: t.sessionId,
+      at: t.at ?? null,
+      turn: t.turn ?? null,
+      targetMode: t.targetMode ?? 'root',
+      specSha256: t.spec ? (evalFiles.find(e => e.path === resolve(t.spec))?.sha256 ?? null) : null
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+  return `sha256:${hashObject({
+    ...(holdout.project !== undefined && { project: holdout.project }),
+    tasks: normalizedTasks,
+    evalFilesHash
+  })}`
+}
+
 export function verifyEvalFreeze(freezeManifest) {
   if (!freezeManifest || !Array.isArray(freezeManifest.files)) return
   for (const entry of freezeManifest.files) {

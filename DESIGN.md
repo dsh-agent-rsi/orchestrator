@@ -58,16 +58,21 @@ Host / CI Operator
 | Split | Research Agent Visibility | Quota & Budget Binding | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Search** | Full white-box (`run.json`, `eval.json`, `trace.diagnostic.json`, blobs, worktree diffs) | Governed by 2-phase `Reserve -> Settle` compute/USD budget | Diagnosis, A/A calibration, subset ablations, full-split promotion |
-| **Validation** | Sanitized aggregates only (`passRate`, `strictPassRate`, `score`, resource means, regression rates; zero task IDs or error strings) | Scarce `maxValidationCalls` (default `5`), bound to `sha256(projectKey + ":" + validationDatasetHash)` in host `quota-registry.json` | Guard against adaptive overfitting across rounds and across recreated campaigns |
-| **Holdout** | Zero visibility during research (`verify` blocked on Agent RPC channel; omitted from `public/`) | Host-only post-research `dsh-orchestrator verify` against a Fresh Seed baseline | Independent final scientific confirmation |
+| **Validation** | Sanitized aggregates only (`passRate`, `strictPassRate`, `score`, resource means, regression rates, `evalVerdict` without `explain`; zero task IDs or error strings) | Shared Mode A/B scarce `maxValidationCalls` (default `5`) in host `quota-registry.json`: `quotaScope: "project_dataset"` (`crossCampaignProtected: true`) when `project` is set, or `"campaign_local"` unless `validation.requireProjectScope: true` | Guard against adaptive overfitting across rounds and (with `project`) across recreated campaigns |
+| **Holdout** | Zero visibility during research (`verify` blocked on Agent RPC channel; omitted from `public/`; `verificationBudget` and `holdout/attempts/` are host-only) | Host-only post-research `dsh-orchestrator verify` against a Fresh Seed baseline with 2-phase `Reserve -> Settle` budget (`budget.verification.mode: "within_total" \| "additional"`), split `holdoutDatasetHash` vs. `holdoutProtocolHash`, append-only `attempts/` history, and `verificationEligibility` classification | Independent final scientific confirmation without selective rerun hiding |
 
-### 2.3 Pluggable Sandbox Backends
+### 2.3 Pluggable Sandbox Backends & Execution-Path Matrix
 
 `sandbox.mode` supports `"auto" | "bwrap" | "container" | "unsafe_local"`:
 - `"bwrap"`: Linux mount/PID namespace isolation via `bubblewrap` (`--tmpfs` masking `archive` and sensitive dirs, selective `--ro-bind` of `archive/public` or `harness/`, and `0o000` empty-file `--ro-bind` over every `evalFreeze` / answer / quota file). Fails closed if unavailable.
 - `"container"`: Rootless Podman/Docker isolation. Fails closed if unavailable.
 - `"unsafe_local"`: Local process fallback with clean environment scrubbing; records `isolationLevel: "process_untrusted"` in `ledger.json` and `public/state.json`.
 - `"auto"` (default): Selects `"bwrap"` (`isolationLevel: "bwrap_namespace"`) on Linux hosts where user namespaces are available, and falls back to `"unsafe_local"` (`isolationLevel: "process_untrusted"`) on Windows/macOS or restricted hosts.
+
+| Execution Path | Linux (`bwrap` available) | Non-Linux / Restricted Host (`auto`) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Mode A (`run`)** | Host loop + `dsh-eval` `command` sandbox (`clean_env` / `bwrap`) | Host loop + `dsh-eval` `clean_env` | Uses the same shared validation quota registry and `evalVerdict` / `admissionDecision` separation as Mode B |
+| **Mode B (`agent-exec` / `eval-step` / `verify`)** | `bwrap_namespace` isolation (`--require-isolation` fails closed if missing) | `process_untrusted` fallback (clean env scrubbing, stamped in ledger) | `public/` strictly omits Holdout, `verificationBudget`, and Validation `explain` |
 
 ---
 
@@ -154,17 +159,17 @@ Whenever any active source is `"untracked"` (e.g., an external un-proxied Resear
 
 ### 5.3 `@dsh-agent-rsi/orchestrator` (`P0.4` & `P0.5`)
 - **Privileged Host Actions**:
-  - `init`: Creates `vault/` + `public/` v2 ledger, freezes eval specs, binds `(project, validationDatasetHash)` quota in host `quota-registry.json`, materializes `seed`, and initializes `research-workspace` (`persistent` Git repo, `inherit` cloned lineage, or `ephemeral`).
+  - `init`: Creates `vault/` + `public/` v2 ledger, freezes eval specs, binds validation quota in host `quota-registry.json` (`project_dataset` / `campaign_local`), materializes `seed`, and initializes `research-workspace` (`persistent` Git repo, `inherit` cloned lineage, or `ephemeral`).
   - `serve`: Hosts newline-delimited JSON v1 RPC over Unix socket / Windows named pipe / `--stdio`, enforcing `AGENT_ALLOWED_ACTIONS = ['register', 'eval-step', 'query', 'diff-candidates']`.
   - `agent-exec`: Launches Role ① Research Agent inside the configured sandbox connected to an in-process Role ② `serve` socket.
-  - `verify`: Host-only Fresh-Seed Holdout verification.
+  - `verify`: Host-only Fresh-Seed Holdout verification with 2-phase `Reserve -> Settle` budget (`budget.verification.mode`), host-only `verificationBudget`, split `holdoutDatasetHash` vs. `holdoutProtocolHash`, append-only `holdout/attempts/<attemptId>/` (`0700`) + `index.json` (`0600`), and `verificationEligibility` classification against `verificationPlan` and host registry history.
   - `export`: Verifies snapshot integrity and exports portable candidate bundle (`bundle.json` + `harness/`).
-  - `run` / `validate` / `discover` / `status` / `report`: Preserved with full `v0.3.2` compatibility (`run` additionally enriches `proposerInput` with `searchTaskSummaries`).
+  - `run` / `validate` / `discover` / `status` / `report`: Preserved with full `v0.3.2` compatibility (`run` additionally enriches `proposerInput` with `searchTaskSummaries`, shares the host validation quota registry with Mode B, and records explicit `evalVerdict` vs. `admissionDecision`).
 - **Research Agent Allowlisted Actions** (direct CLI or automatic proxy via `DSH_RSI_CONTROLLER_SOCKET`):
   - `register`: Multi-parent `parentIds`, `hypothesis`, auto-detected Git `workspaceRef`, immutable `harness/` snapshot, 0-token `mutation` trust-region gate, and L0 `preflight` checks.
-  - `eval-step`: Supports `seed` A/A noise calibration (`repeats >= 2`), arbitrary `search` task subsets, `mergePriorRuns` incremental sampling, and quota-metered `validation` gate evaluations.
-  - `query`: Pure structured fact views (`overview`, `candidates`, `experiments`, `runs`, `tasks_matrix`, `budget`) read strictly from `public/`.
-  - `diff-candidates`: Snapshot inline/file diffs plus paired task outcome deltas across shared `baseContextHash` contexts.
+  - `eval-step`: Supports `seed` A/A noise calibration (`repeats >= 2`), arbitrary `search` task subsets, `mergePriorRuns` incremental sampling, explicit `evalVerdict` vs. `admissionDecision` separation, and quota-metered `validation` (with `evalVerdict.explain` stripped from `public/`).
+  - `query`: Pure structured fact views (`overview`, `candidates`, `experiments`, `runs`, `tasks_matrix`, `budget`) read strictly from `public/`; separates single-arm vs. pairwise statuses (`singleStatus`, `pairwiseStatus`).
+  - `diff-candidates`: Snapshot inline/file diffs plus separated `contemporaneousPaired` (same-batch) vs. `historicalPooled` (cross-batch) task outcomes (`--scope both|contemporaneous|historical`, `--experiment-id <EXP_ID>`), keeping `pairedOutcomes` as a legacy compatibility field.
 
 ---
 
@@ -173,3 +178,4 @@ Whenever any active source is `"untracked"` (e.g., an external un-proxied Resear
 1. **ADR-01 (Specification Placement)**: This document lives at `orchestrator/DESIGN.md` as the authoritative protocol reference and is mirrored in the bilingual ecosystem documentation (`dsh-agent-rsi.github.io`).
 2. **ADR-02 (Archive & Wire Versioning)**: CLI stdin/stdout requests and responses remain `schemaVersion: 1` (additive evolution). The dual-view append-only archive uses `archiveVersion: 2` while projecting top-level `state.json`, `events.jsonl`, and `summary.md` so all `v0.3.x` host commands (`status`, `report`, `verify`) and `demo` workflows operate without regression.
 3. **ADR-03 (Cross-Platform Sandbox Strategy)**: `bwrap` provides zero-daemon kernel mount/PID isolation on Linux; `auto` gracefully degrades to clean-env `unsafe_local` on non-Linux or unprivileged hosts while explicitly stamping `isolationLevel: "process_untrusted"` in the ledger so benchmark consumers can distinguish hardware/OS-isolated runs from local debug runs.
+4. **ADR-04 (v0.5 Evidence Integrity Guardrails)**: Comparison scope (`contemporaneousPaired` vs. `historicalPooled`), validation quota enforcement (`Mode A` and `Mode B` sharing `quota.mjs` with explicit `quotaScope`), Holdout verification budget/attempt history (`verificationBudget`, `holdoutDatasetHash` vs. `holdoutProtocolHash`, `verificationEligibility`), multi-unit statistical reporting (`eval` `run`/`task_rule`/`task_mean`), and `evalVerdict` vs. `admissionDecision` separation are all additive within `schemaVersion: 1`. Canonical 4-bucket `cost.buckets` remains unchanged; Holdout-specific totals live solely in host-only `verificationBudget`.
