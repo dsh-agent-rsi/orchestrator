@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import {
@@ -23,6 +24,12 @@ import {
   writeJsonAtomic,
   writeTextAtomic
 } from './archive.mjs'
+import {
+  assessRoleCapabilities,
+  buildEvidenceBinding,
+  enforceRequiredCapabilities,
+  sanitizeEvidenceBindingForPublic
+} from './capabilities.mjs'
 import {
   COMPARABILITY_LEVELS,
   DIFF_SCOPES,
@@ -60,6 +67,10 @@ import {
   recordHoldoutDatasetAttemptStart,
   withFileLock
 } from './quota.mjs'
+import {
+  reconcileLedgerState,
+  writeAttemptReceipt
+} from './reconcile.mjs'
 import { createSandboxedReplayInvoke, detectSandboxBackend } from './sandbox.mjs'
 import { runEvalJson } from './tools.mjs'
 
@@ -455,20 +466,23 @@ function buildEvaluationContext({
   executionMode = 'checkpoint_fork',
   modelLock,
   baselineId,
-  repeats
+  repeats,
+  orderPolicy = 'fixed'
 }) {
   const taskIds = selectedTasks.map(t => t.id).sort()
   const taskSetHash = `sha256:${hashObject(taskIds)}`
   const isCanonicalFullSplit = split === 'search' && taskIds.length === canonicalTaskCount
-  const baseContextHash = `sha256:${hashObject({
+  const hashPayload = {
     split,
     datasetVersion,
     taskSetHash,
     evaluatorHash,
     executionMode,
     modelLock,
-    baselineId: baselineId ?? null
-  })}`
+    baselineId: baselineId ?? null,
+    ...(orderPolicy === 'balanced_block' && { orderPolicy })
+  }
+  const baseContextHash = `sha256:${hashObject(hashPayload)}`
   return {
     split,
     datasetVersion,
@@ -481,6 +495,7 @@ function buildEvaluationContext({
     modelLock,
     baselineId: baselineId ?? null,
     repeats,
+    ...(orderPolicy === 'balanced_block' && { orderPolicy }),
     baseContextHash
   }
 }
@@ -491,6 +506,7 @@ function sanitizeCandidateForPublic(cand) {
 }
 
 function sanitizeExperimentForPublic(exp) {
+  const pubBinding = exp.evidenceBinding ? sanitizeEvidenceBindingForPublic(exp.evidenceBinding) : undefined
   if (exp.split === 'validation') {
     return {
       id: exp.id,
@@ -505,13 +521,14 @@ function sanitizeExperimentForPublic(exp) {
       budgetExceeded: Boolean(exp.budgetExceeded),
       ...(exp.sanitizedEvalVerdict && { evalVerdict: exp.sanitizedEvalVerdict }),
       ...(exp.admissionDecision && { admissionDecision: exp.admissionDecision }),
+      ...(pubBinding && { evidenceBinding: pubBinding }),
       metrics: exp.sanitizedValidationMetrics ?? null,
       budgetReceipt: exp.budgetReceipt,
       createdAt: exp.createdAt,
       finishedAt: exp.finishedAt
     }
   }
-  return exp
+  return pubBinding ? { ...exp, evidenceBinding: pubBinding } : exp
 }
 
 function computeBudgetView(ledger) {
@@ -519,6 +536,10 @@ function computeBudgetView(ledger) {
   const reservedArms = ledger.budget.activeReservations.reduce((s, r) => s + (r.arms ?? 0), 0)
   const reservedTokens = ledger.budget.activeReservations.reduce((s, r) => s + (r.tokens ?? 0), 0)
   const reservedUsd = ledger.budget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
+  const pendingReconciliationCount = [
+    ...(ledger.budget.activeReservations ?? []),
+    ...(ledger.verificationBudget?.activeReservations ?? [])
+  ].filter((r, i, arr) => r && r.dispatchState === 'pending_reconciliation' && arr.findIndex(x => x?.id === r.id) === i).length
   const caps = ledger.budget.caps
   const settled = ledger.budget.settled
   const spentUsd = ledger.cost.totals.observedFloorUsd ?? 0
@@ -538,6 +559,7 @@ function computeBudgetView(ledger) {
     },
     reserved: {
       activeCount: ledger.budget.activeReservations.length,
+      pendingReconciliationCount,
       replayCalls: reservedReplayCalls,
       arms: reservedArms,
       tokens: reservedTokens,
@@ -575,14 +597,41 @@ function computeBudgetView(ledger) {
   }
 }
 
+function isLedgerAccountingComplete(ledger) {
+  return ledger.budget?.tokenAccountingComplete !== false && ledger.cost?.accountingComplete !== false
+}
+
+function computeLedgerRoleCapabilities(archiveDir, ledger) {
+  let vaultProtected = process.platform !== 'win32'
+  if (vaultProtected && existsSync(join(archiveDir, 'vault'))) {
+    try {
+      const mode = statSync(join(archiveDir, 'vault')).mode & 0o777
+      vaultProtected = (mode & 0o077) === 0
+    } catch {
+      vaultProtected = false
+    }
+  }
+  return assessRoleCapabilities({
+    sandboxInfo: ledger.sandbox,
+    config: ledger.config,
+    executionMode: 'checkpoint_fork',
+    accountingComplete: isLedgerAccountingComplete(ledger),
+    vaultProtected
+  })
+}
+
 function syncLedgerViews(archiveDir, ledger) {
   const dir = resolve(archiveDir)
   const now = new Date().toISOString()
   ledger.updatedAt = now
+  ledger.commitSeq = (Number.isSafeInteger(ledger.commitSeq) && ledger.commitSeq >= 0 ? ledger.commitSeq : 0) + 1
+  if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+  if (!Array.isArray(ledger.reconciliationHistory)) ledger.reconciliationHistory = []
 
   const reservedUsd = ledger.budget.activeReservations.reduce((s, r) => s + (r.usd ?? 0), 0)
   recomputeCostTotals(ledger.cost, reservedUsd)
 
+  ledger.roleCapabilities = computeLedgerRoleCapabilities(dir, ledger)
   ledger.frontierIds = computeParetoFrontier(ledger.candidates)
   const best = selectBestCandidate(ledger.candidates)
   ledger.bestCandidateId = best ? best.id : 'seed'
@@ -614,6 +663,7 @@ function syncLedgerViews(archiveDir, ledger) {
     schemaVersion: 1,
     archiveVersion: 2,
     producer: 'dsh-agent-rsi/orchestrator',
+    sourceCommitSeq: ledger.commitSeq,
     campaign: ledger.campaign,
     ...(ledger.project !== undefined && { project: ledger.project }),
     configHash: ledger.configHash,
@@ -625,6 +675,7 @@ function syncLedgerViews(archiveDir, ledger) {
     finishedAt: ledger.finishedAt,
     sandboxBackend: ledger.sandbox.backend,
     isolationLevel: ledger.sandbox.isolationLevel,
+    roleCapabilities: ledger.roleCapabilities,
     workspace: {
       mode: ledger.workspace.mode,
       headCommit: ledger.workspace.headCommit,
@@ -781,6 +832,7 @@ function collectLedgerMaskedFiles(ledger) {
 
 export function getLedgerSandboxContext(archiveDir) {
   const { dir, ledger } = loadVaultLedger(archiveDir)
+  const roleCapabilities = ledger.roleCapabilities ?? computeLedgerRoleCapabilities(dir, ledger)
   return {
     archiveDir: dir,
     workspaceDir: ledger.workspace?.dir ?? join(dir, 'research-workspace'),
@@ -789,8 +841,207 @@ export function getLedgerSandboxContext(archiveDir) {
     sandboxBackend: ledger.sandbox?.backend ?? 'unsafe_local',
     isolationLevel: ledger.sandbox?.isolationLevel ?? 'process_untrusted',
     requireIsolation: Boolean(ledger.sandbox?.requireIsolation),
+    requiredCapabilities: ledger.config?.sandbox?.requiredCapabilities ?? [],
+    roleCapabilities,
     maskedFiles: collectLedgerMaskedFiles(ledger)
   }
+}
+
+function findReservationInLedger(ledger, reservationId) {
+  const fromMain = (ledger.budget?.activeReservations ?? []).find(r => r?.id === reservationId)
+  if (fromMain) return fromMain
+  return (ledger.verificationBudget?.activeReservations ?? []).find(r => r?.id === reservationId) ?? null
+}
+
+function markReservationDispatched(archiveDir, reservationId) {
+  return withLedgerLock(archiveDir, () => {
+    const { ledger } = loadVaultLedger(archiveDir)
+    const found = findReservationInLedger(ledger, reservationId)
+    if (!found) {
+      const err = new Error(`STALE_RESERVATION_OWNER: reservation "${reservationId}" is no longer active before dispatch.`)
+      err.code = 'STALE_RESERVATION_OWNER'
+      throw err
+    }
+    const now = new Date().toISOString()
+    for (const arr of [ledger.budget?.activeReservations, ledger.verificationBudget?.activeReservations]) {
+      if (!Array.isArray(arr)) continue
+      for (const item of arr) {
+        if (item?.id === reservationId) {
+          item.dispatchState = 'dispatched'
+          item.dispatchedAt = now
+        }
+      }
+    }
+    ledger.commitSeq = (Number.isSafeInteger(ledger.commitSeq) && ledger.commitSeq >= 0 ? ledger.commitSeq : 0) + 1
+    writeJsonAtomic(join(resolve(archiveDir), 'vault', 'ledger.json'), ledger)
+  })
+}
+
+function recordAttemptReceiptIfOwned(archiveDir, reservationId, attemptId, payload) {
+  return withLedgerLock(archiveDir, () => {
+    const { ledger } = loadVaultLedger(archiveDir)
+    const found = findReservationInLedger(ledger, reservationId)
+    if (!found) {
+      const err = new Error(`STALE_RESERVATION_OWNER: reservation "${reservationId}" (${attemptId}) is no longer active before recording receipt.`)
+      err.code = 'STALE_RESERVATION_OWNER'
+      throw err
+    }
+    writeAttemptReceipt(archiveDir, attemptId, payload)
+    const now = new Date().toISOString()
+    for (const arr of [ledger.budget?.activeReservations, ledger.verificationBudget?.activeReservations]) {
+      if (!Array.isArray(arr)) continue
+      for (const item of arr) {
+        if (item?.id === reservationId) {
+          item.dispatchState = 'receipt_recorded'
+          item.receiptAttemptId = attemptId
+          item.receiptRecordedAt = now
+        }
+      }
+    }
+    ledger.commitSeq = (Number.isSafeInteger(ledger.commitSeq) && ledger.commitSeq >= 0 ? ledger.commitSeq : 0) + 1
+    writeJsonAtomic(join(resolve(archiveDir), 'vault', 'ledger.json'), ledger)
+    return true
+  })
+}
+
+function applyAttemptReceiptUnlocked(ledger, res, receipt) {
+  if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+  const attemptId = receipt?.attemptId ?? res?.attemptId ?? res?.id
+  if (!attemptId || ledger.settledAttemptIds.includes(attemptId)) return false
+  const replayCalls = Number.isSafeInteger(receipt.actualReplayCalls) ? receipt.actualReplayCalls : 0
+  const arms = Number.isSafeInteger(receipt.actualArms) ? receipt.actualArms : 0
+  const tokens = Number.isFinite(receipt.actualTokens) ? receipt.actualTokens : 0
+  const observedUsd = Number.isFinite(receipt.observedUsd) ? receipt.observedUsd : 0
+  if (receipt.kind === 'holdout') {
+    const alreadyRecorded = (ledger.holdoutHistory ?? []).some(h => h.attemptId === attemptId)
+    if (!alreadyRecorded) {
+      if (ledger.verificationBudget?.settled) {
+        ledger.verificationBudget.settled.attempts = (ledger.verificationBudget.settled.attempts ?? 0) + 1
+        ledger.verificationBudget.settled.replayCalls = (ledger.verificationBudget.settled.replayCalls ?? 0) + replayCalls
+        ledger.verificationBudget.settled.arms = (ledger.verificationBudget.settled.arms ?? 0) + arms
+        ledger.verificationBudget.settled.totalTokens = (ledger.verificationBudget.settled.totalTokens ?? 0) + tokens
+        ledger.verificationBudget.settled.costUsd = Number(((ledger.verificationBudget.settled.costUsd ?? 0) + observedUsd).toFixed(8))
+      }
+      if ((receipt.verificationMode ?? res?.mode) === 'within_total') {
+        ledger.budget.settled.replayCalls += replayCalls
+        ledger.budget.settled.arms += arms
+        ledger.budget.settled.totalTokens += tokens
+        if (observedUsd > 0 && ledger.cost?.buckets?.subjectCandidate) {
+          const b = ledger.cost.buckets.subjectCandidate
+          if (b.coverage === 'none') b.coverage = 'estimated'
+          b.replayArms = (b.replayArms ?? 0) + arms
+          b.estimatedUsd = Number(((b.estimatedUsd ?? 0) + observedUsd).toFixed(8))
+          b.observedFloorUsd = Number(((b.observedFloorUsd ?? 0) + observedUsd).toFixed(8))
+        }
+      }
+      if (!Array.isArray(ledger.holdoutHistory)) ledger.holdoutHistory = []
+      ledger.holdoutHistory.push({
+        attemptId,
+        candidateId: receipt.candidateId ?? res?.candidateId ?? null,
+        status: receipt.status ?? 'error',
+        verificationMode: receipt.verificationMode ?? res?.mode ?? 'within_total',
+        verificationEligibility: receipt.verificationEligibility ?? 'unknown',
+        reconciledFromReceipt: true,
+        verifiedAt: receipt.recordedAt ?? new Date().toISOString()
+      })
+      if (receipt.quotaRegistryPath && receipt.registryKey && receipt.archiveDir) {
+        finalizeHoldoutDatasetAttempt({
+          quotaRegistryPath: receipt.quotaRegistryPath,
+          registryKey: receipt.registryKey,
+          attemptId,
+          archiveDir: receipt.archiveDir,
+          status: receipt.status ?? 'error',
+          verificationEligibility: receipt.verificationEligibility ?? 'unknown'
+        })
+      }
+    }
+  } else {
+    const expId = receipt.experimentId ?? attemptId
+    if (!ledger.experiments.some(e => e.id === expId)) {
+      ledger.budget.settled.experiments += 1
+      ledger.budget.settled.replayCalls += replayCalls
+      ledger.budget.settled.arms += arms
+      ledger.budget.settled.totalTokens += tokens
+      if (receipt.expStatus === 'error') {
+        ledger.budget.settled.consecutiveErrors += 1
+      } else if (receipt.expStatus === 'completed') {
+        ledger.budget.settled.consecutiveErrors = 0
+      }
+      if (observedUsd > 0 && ledger.cost?.buckets?.subjectCandidate) {
+        const b = ledger.cost.buckets.subjectCandidate
+        if (b.coverage === 'none') b.coverage = 'estimated'
+        b.replayArms = (b.replayArms ?? 0) + arms
+        b.estimatedUsd = Number(((b.estimatedUsd ?? 0) + observedUsd).toFixed(8))
+        b.observedFloorUsd = Number(((b.observedFloorUsd ?? 0) + observedUsd).toFixed(8))
+      }
+      ledger.experiments.push({
+        id: expId,
+        split: receipt.split ?? res?.split ?? 'search',
+        candidateId: receipt.candidateId ?? res?.candidateId ?? null,
+        baselineId: receipt.baselineId ?? 'seed',
+        status: receipt.expStatus ?? 'error',
+        reason: receipt.reason ?? 'Reconciled from persisted attempt receipt.',
+        comparability: 'insufficient_evidence',
+        canonicalEligible: false,
+        budgetExceeded: Boolean(receipt.budgetExceeded),
+        reconciledFromReceipt: true,
+        taskCount: receipt.completedTaskCount ?? 0,
+        repeats: receipt.repeats ?? 1,
+        runIds: [],
+        budgetReceipt: {
+          reservationId: res?.id ?? null,
+          settledReplayCalls: replayCalls,
+          settledArms: arms,
+          settledTokens: tokens,
+          observedBatchUsd: Number(observedUsd.toFixed(8))
+        },
+        createdAt: receipt.startedAt ?? receipt.recordedAt ?? new Date().toISOString(),
+        finishedAt: receipt.recordedAt ?? new Date().toISOString()
+      })
+    }
+  }
+  ledger.settledAttemptIds.push(attemptId)
+  return true
+}
+
+function checkStaleReservationOnSettle(ledger, reservationId, attemptId) {
+  if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+  if (ledger.settledAttemptIds.includes(attemptId)) {
+    return { status: 'already_settled' }
+  }
+  const active = findReservationInLedger(ledger, reservationId)
+  if (!active) {
+    const reconciled = (ledger.reconciliationHistory ?? []).some(h => h.reservationId === reservationId || h.attemptId === attemptId)
+    if (reconciled) {
+      const err = new Error(`STALE_RESERVATION_OWNER: reservation "${reservationId}" (${attemptId}) was already reconciled by host.`)
+      err.code = 'STALE_RESERVATION_OWNER'
+      throw err
+    }
+  }
+  return { status: 'owned' }
+}
+
+export function reconcileLedger(archiveDir, opts = {}) {
+  const dir = resolve(archiveDir)
+  return withLedgerLock(dir, () => {
+    const { ledger } = loadVaultLedger(dir)
+    const result = reconcileLedgerState(dir, ledger, {
+      reservationId: opts.reservationId ?? null,
+      resolution: opts.resolution ?? 'auto',
+      note: opts.note ?? null,
+      rebuildProjections: Boolean(opts.rebuildProjections),
+      dryRun: Boolean(opts.dryRun),
+      ownerCheck: opts.ownerCheck,
+      settleReceipt: applyAttemptReceiptUnlocked,
+      syncViews: syncLedgerViews,
+      appendEvent: appendArchiveEvent
+    })
+    return {
+      archive: dir,
+      ...result,
+      budget: computeBudgetView(ledger)
+    }
+  })
 }
 
 export function initLedger(loadedConfig, opts = {}) {
@@ -807,6 +1058,9 @@ export function initLedger(loadedConfig, opts = {}) {
       }
       if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
       for (const cand of ledger.candidates) verifyHarnessSnapshot(cand)
+      if (!Number.isSafeInteger(ledger.commitSeq) || ledger.commitSeq < 0) ledger.commitSeq = 0
+      if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+      if (!Array.isArray(ledger.reconciliationHistory)) ledger.reconciliationHistory = []
       const hasSandboxUpdate =
         opts.sandboxMode !== undefined ||
         opts.requireIsolation !== undefined ||
@@ -824,11 +1078,25 @@ export function initLedger(loadedConfig, opts = {}) {
           requireIsolation: nextRequireIsolation
         }
       }
-      const { publicState } = syncLedgerViews(dir, ledger)
+      const nextRoleCaps = computeLedgerRoleCapabilities(dir, ledger)
+      const reqCaps = config.sandbox?.requiredCapabilities ?? ledger.config?.sandbox?.requiredCapabilities ?? []
+      if (reqCaps.length > 0) {
+        enforceRequiredCapabilities(nextRoleCaps, reqCaps)
+      }
+      const reconciliation = reconcileLedgerState(dir, ledger, {
+        resolution: 'auto',
+        settleReceipt: applyAttemptReceiptUnlocked,
+        syncViews: syncLedgerViews,
+        appendEvent: appendArchiveEvent
+      })
+      const { publicState } = reconciliation.projectionsRebuilt
+        ? { publicState: readJson(join(dir, 'public', 'state.json')) }
+        : syncLedgerViews(dir, ledger)
       appendArchiveEvent(dir, { event: 'ledger_resumed', campaign: config.campaign, configHash })
       return {
         archive: dir,
         resumed: true,
+        ...(reconciliation.actions.length > 0 && { reconciliation }),
         state: publicState,
         workspaceDir: ledger.workspace.dir
       }
@@ -842,6 +1110,17 @@ export function initLedger(loadedConfig, opts = {}) {
   const requestedSandboxMode = opts.sandboxMode ?? config.sandbox?.mode ?? 'auto'
   const requireIsolation = Boolean(opts.requireIsolation ?? config.sandbox?.requireIsolation ?? false)
   const detectedSandbox = detectSandboxBackend(requestedSandboxMode, { requireIsolation })
+  const initialReqCaps = config.sandbox?.requiredCapabilities ?? []
+  if (initialReqCaps.length > 0) {
+    const preCaps = assessRoleCapabilities({
+      sandboxInfo: { backend: detectedSandbox.backend, isolationLevel: detectedSandbox.isolationLevel },
+      config,
+      executionMode: 'checkpoint_fork',
+      accountingComplete: true,
+      vaultProtected: process.platform !== 'win32'
+    })
+    enforceRequiredCapabilities(preCaps, initialReqCaps)
+  }
 
   mkdirSync(join(dir, 'vault', 'experiments'), { recursive: true })
   mkdirSync(join(dir, 'vault', 'runs'), { recursive: true })
@@ -943,7 +1222,8 @@ export function initLedger(loadedConfig, opts = {}) {
     executionMode: 'checkpoint_fork',
     modelLock: canonicalModelLock,
     baselineId: 'seed',
-    repeats: config.repeats
+    repeats: config.repeats,
+    orderPolicy: config.orderPolicy
   })
 
   const reservedTasks = [...config.tasks, ...(config.validation?.tasks ?? [])].map(t => ({
@@ -998,6 +1278,9 @@ export function initLedger(loadedConfig, opts = {}) {
       }
       : null,
     holdoutHistory: [],
+    commitSeq: 0,
+    settledAttemptIds: [],
+    reconciliationHistory: [],
     counters: {
       nextExperimentSeq: 1,
       nextRunSeq: 1,
@@ -1485,6 +1768,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
     const { ledger } = loadVaultLedger(dir)
     if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
     if (ledger.holdoutFreeze) verifyEvalFreeze(ledger.holdoutFreeze)
+    const reqCaps = ledger.config?.sandbox?.requiredCapabilities ?? []
+    if (reqCaps.length > 0) {
+      enforceRequiredCapabilities(computeLedgerRoleCapabilities(dir, ledger), reqCaps)
+    }
 
     const cand = ledger.candidates.find(c => c.id === candidateId)
     if (!cand) throw new Error(`Candidate "${candidateId}" not found in archive`)
@@ -1619,7 +1906,12 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
     const reservationId = `res-${randomUUID()}`
     ledger.budget.activeReservations.push({
       id: reservationId,
+      attemptId: experimentId,
       experimentId,
+      kind: 'eval_step',
+      dispatchState: 'reserved',
+      ownerPid: process.pid,
+      ownerHost: hostname(),
       candidateId,
       split,
       replayCalls: worstReplayCalls,
@@ -1647,7 +1939,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         model: activeModel
       },
       baselineId: isCalibration ? null : baselineId,
-      repeats
+      repeats,
+      orderPolicy: ledger.config.orderPolicy
     })
 
     const priorExpIds = (split === 'search' && !isCalibration && mergePriorRuns)
@@ -1815,10 +2108,17 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
           ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
           ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
           ...(task.account !== undefined && { account: task.account }),
+          ...(prepared.config.orderPolicy !== undefined && { orderPolicy: prepared.config.orderPolicy }),
+          ...((prepared.config.orderPolicy === 'balanced_block' || prepared.config.orderSeed !== undefined) && {
+            orderSeed: `${prepared.config.orderSeed ?? prepared.experimentId}:${task.id}`
+          }),
           repeats: prepared.repeats,
           variants
         }
 
+        if (actualReplayCalls === 0) {
+          markReservationDispatched(dir, prepared.reservationId)
+        }
         actualReplayCalls += 1
         const replayCompare = replayInvoker(replayReq)
         writeJsonAtomic(join(vaultTaskDir, 'replay-compare.json'), replayCompare)
@@ -2004,9 +2304,48 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       executionError = err
     }
 
+    if (actualReplayCalls > 0) {
+      recordAttemptReceiptIfOwned(dir, prepared.reservationId, prepared.experimentId, {
+        kind: 'eval_step',
+        experimentId: prepared.experimentId,
+        candidateId,
+        baselineId: prepared.baselineId,
+        split,
+        actualReplayCalls,
+        actualArms,
+        actualTokens,
+        observedUsd: runningObservedUsd,
+        completedTaskCount: batchTaskEntries.length,
+        repeats: prepared.repeats,
+        budgetExceeded: Boolean(budgetStop),
+        expStatus: executionError ? 'error' : 'completed',
+        reason: executionError?.message ?? null,
+        startedAt
+      })
+    }
+
     // Phase 2: Fast in-memory atomic settlement under lock (zero subprocess spawns).
     return withLedgerLock(dir, () => {
       const { ledger } = loadVaultLedger(dir)
+      const ownerState = checkStaleReservationOnSettle(ledger, prepared.reservationId, prepared.experimentId)
+      if (ownerState.status === 'already_settled') {
+        settledInLock = true
+        const existing = ledger.experiments.find(e => e.id === prepared.experimentId)
+        const pubState = readJson(join(dir, 'public', 'state.json'))
+        return {
+          schemaVersion: 1,
+          producer: 'dsh-agent-rsi/orchestrator',
+          action: 'eval-step',
+          archive: dir,
+          idempotentReplay: true,
+          experiment: existing ? sanitizeExperimentForPublic(existing) : null,
+          bestCandidateId: pubState.bestCandidateId,
+          frontierIds: pubState.frontierIds,
+          budget: pubState.budget,
+          cost: pubState.cost,
+          ...(pubState.validationQuota && { validationQuota: pubState.validationQuota })
+        }
+      }
       ledger.budget.activeReservations = ledger.budget.activeReservations.filter(r => r.id !== prepared.reservationId)
 
       // Integrity re-verification before committing evidence.
@@ -2465,6 +2804,33 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       )
 
       const finishedAt = new Date().toISOString()
+      const taskScheduling = {}
+      for (const entry of batchTaskEntries) {
+        if (entry.replayCompare?.scheduling) {
+          taskScheduling[entry.taskId] = entry.replayCompare.scheduling
+        }
+      }
+      const hasTaskScheduling = Object.keys(taskScheduling).length > 0
+      const roleCapsNow = computeLedgerRoleCapabilities(dir, ledger)
+      const baseCandObj = prepared.baselineId ? ledger.candidates.find(c => c.id === prepared.baselineId) : null
+      const knownLimitations = [
+        ...(roleCapsNow.unverifiedGaps ?? []).map(g => `unverified:${g.domain}`),
+        ...(split === 'search' ? ['conditional_checkpoint_fork', 'adaptive_search_split'] : []),
+        ...(split === 'validation' ? ['conditional_checkpoint_fork', 'validation_reuse_risk'] : []),
+        ...(!isLedgerAccountingComplete(ledger) ? ['incomplete_accounting'] : [])
+      ]
+      const evidenceBinding = buildEvidenceBinding({
+        candidateId,
+        candidateManifestHash: liveCand?.harnessSnapshot?.manifestHash ?? null,
+        baselineId: prepared.baselineId ?? null,
+        baselineManifestHash: baseCandObj?.harnessSnapshot?.manifestHash ?? null,
+        baseContextHash: prepared.evaluationContext?.baseContextHash ?? null,
+        executionMode: prepared.evaluationContext?.executionMode ?? 'checkpoint_fork',
+        split,
+        roleCapabilitiesDigest: roleCapsNow.digest,
+        accountingComplete: isLedgerAccountingComplete(ledger),
+        knownLimitations
+      })
       const expRecord = {
         id: prepared.experimentId,
         split,
@@ -2486,6 +2852,8 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         canonicalEligible,
         budgetExceeded,
         evaluationContext: prepared.evaluationContext,
+        evidenceBinding,
+        ...(hasTaskScheduling && { scheduling: taskScheduling }),
         mergedExperimentIds,
         taskCount: batchTaskEntries.length,
         repeats: prepared.repeats,
@@ -2499,6 +2867,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
         finishedAt
       }
 
+      if (liveCand) {
+        liveCand.lastEvidenceBinding = sanitizeEvidenceBindingForPublic(evidenceBinding)
+      }
+
       writeJsonAtomic(join(dir, 'vault', 'experiments', prepared.experimentId, 'experiment.json'), expRecord)
       const pubExpDir = join(dir, 'public', 'experiments', prepared.experimentId)
       mkdirSync(pubExpDir, { recursive: true })
@@ -2508,6 +2880,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       }
 
       ledger.experiments.push(expRecord)
+      if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+      if (!ledger.settledAttemptIds.includes(prepared.experimentId)) {
+        ledger.settledAttemptIds.push(prepared.experimentId)
+      }
       const { publicState } = syncLedgerViews(dir, ledger)
       settledInLock = true
       appendArchiveEvent(dir, {
@@ -2540,6 +2916,9 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
       try {
         withLedgerLock(dir, () => {
           const { ledger } = loadVaultLedger(dir)
+          if (err?.code === 'STALE_RESERVATION_OWNER') return
+          const ownerState = checkStaleReservationOnSettle(ledger, prepared.reservationId, prepared.experimentId)
+          if (ownerState.status === 'already_settled') return
           const beforeLen = ledger.budget.activeReservations.length
           ledger.budget.activeReservations = ledger.budget.activeReservations.filter(r => r.id !== prepared.reservationId)
           if (!ledger.experiments.some(e => e.id === prepared.experimentId)) {
@@ -2609,6 +2988,10 @@ export function runEvalStep(archiveDir, request, { tools, useSandbox = true, raw
             mkdirSync(join(dir, 'public', 'experiments', prepared.experimentId), { recursive: true })
             writeJsonAtomic(join(dir, 'public', 'experiments', prepared.experimentId, 'experiment.json'), sanitizeExperimentForPublic(errExp))
             ledger.experiments.push(errExp)
+            if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+            if (!ledger.settledAttemptIds.includes(prepared.experimentId)) {
+              ledger.settledAttemptIds.push(prepared.experimentId)
+            }
             syncLedgerViews(dir, ledger)
           } else if (ledger.budget.activeReservations.length !== beforeLen) {
             syncLedgerViews(dir, ledger)
@@ -2678,8 +3061,10 @@ export function queryLedger(archiveDir, request = {}) {
       campaign: state.campaign,
       ...(state.project !== undefined && { project: state.project }),
       archiveVersion: state.archiveVersion ?? 1,
+      ...(state.sourceCommitSeq !== undefined && { sourceCommitSeq: state.sourceCommitSeq }),
       isolationLevel: state.isolationLevel ?? 'process_untrusted',
       sandboxBackend: state.sandboxBackend ?? 'unsafe_local',
+      ...(state.roleCapabilities && { roleCapabilities: state.roleCapabilities }),
       workspace: state.workspace ?? null,
       canonicalSearchContextHash: state.canonicalSearchContextHash ?? null,
       searchTasks: state.searchTasks ?? [],
@@ -3472,6 +3857,10 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
 
   const prepared = withLedgerLock(dir, () => {
     const { ledger } = loadVaultLedger(dir)
+    const reqCaps = ledger.config?.sandbox?.requiredCapabilities ?? []
+    if (reqCaps.length > 0) {
+      enforceRequiredCapabilities(computeLedgerRoleCapabilities(dir, ledger), reqCaps)
+    }
     const { hasLegacyUnknownHistory, legacyHoldoutSnapshot } = ensureVerificationState(ledger)
     if (ledger.evalFreeze) verifyEvalFreeze(ledger.evalFreeze)
     if (ledger.holdoutFreeze) verifyEvalFreeze(ledger.holdoutFreeze)
@@ -3610,6 +3999,10 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
     const reservation = {
       id: reservationId,
       attemptId,
+      kind: 'holdout',
+      dispatchState: 'reserved',
+      ownerPid: process.pid,
+      ownerHost: hostname(),
       candidateId: targetId,
       split: 'holdout',
       mode: vMode,
@@ -3818,6 +4211,10 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
         ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
         ...(task.account !== undefined && { account: task.account }),
+        ...(prepared.config.orderPolicy !== undefined && { orderPolicy: prepared.config.orderPolicy }),
+        ...((prepared.config.orderPolicy === 'balanced_block' || prepared.config.orderSeed !== undefined) && {
+          orderSeed: `${prepared.config.orderSeed ?? prepared.attemptId}:${task.id}`
+        }),
         repeats: prepared.holdout.repeats,
         variants: [
           { name: 'baseline', ...seedExecVariant },
@@ -3825,6 +4222,9 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         ]
       }
 
+      if (actualReplayCalls === 0) {
+        markReservationDispatched(dir, prepared.reservationId)
+      }
       actualReplayCalls += 1
       let replayCompare
       try {
@@ -3918,9 +4318,35 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
       ? `Holdout rejected: model consistency mismatch (${modelCheck.violations.length > 0 ? modelCheck.violations.map(v => `${v.type}:${v.field}`).join(', ') : 'cross_arm_model_drift'}).`
       : admission.reason
 
+    const preSettlementUsd = computeAdditionalHoldoutObservedUsd(prepared.config.pricing, pendingArms, evalResults)
+    if (actualReplayCalls > 0) {
+      recordAttemptReceiptIfOwned(dir, prepared.reservationId, prepared.attemptId, {
+        kind: 'holdout',
+        attemptId: prepared.attemptId,
+        candidateId: prepared.targetId,
+        verificationMode: prepared.verificationMode,
+        verificationEligibility: prepared.eligibility.classification,
+        status: finalStatus,
+        actualReplayCalls,
+        actualArms,
+        actualTokens,
+        observedUsd: preSettlementUsd,
+        startedAt: prepared.startedAt,
+        quotaRegistryPath: prepared.registryTouch.quotaRegistryPath,
+        registryKey: prepared.registryTouch.registryKey,
+        archiveDir: dir
+      })
+    }
+
     return withLedgerLock(dir, () => {
       const { ledger } = loadVaultLedger(dir)
       ensureVerificationState(ledger)
+      const ownerState = checkStaleReservationOnSettle(ledger, prepared.reservationId, prepared.attemptId)
+      if (ownerState.status === 'already_settled') {
+        settled = true
+        const existingPath = join(dir, 'holdout', prepared.targetId, 'verification.json')
+        return existsSync(existingPath) ? resolveHoldoutForArchive(dir, readJson(existingPath)) : null
+      }
       verifyAllFreezesAndSnapshots()
 
       let batchObservedUsd = 0
@@ -3936,13 +4362,35 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         ledger.budget.settled.arms += actualArms
         ledger.budget.settled.totalTokens += actualTokens
       } else {
-        batchObservedUsd = computeAdditionalHoldoutObservedUsd(ledger.config.pricing, pendingArms, evalResults)
+        batchObservedUsd = preSettlementUsd
       }
       ledger.verificationBudget.settled.attempts += 1
       ledger.verificationBudget.settled.replayCalls += actualReplayCalls
       ledger.verificationBudget.settled.arms += actualArms
       ledger.verificationBudget.settled.totalTokens += actualTokens
       ledger.verificationBudget.settled.costUsd = Number(((ledger.verificationBudget.settled.costUsd ?? 0) + batchObservedUsd).toFixed(8))
+
+      const roleCapsNow = computeLedgerRoleCapabilities(dir, ledger)
+      const knownLimitations = [
+        ...(roleCapsNow.unverifiedGaps ?? []).map(g => `unverified:${g.domain}`),
+        'conditional_checkpoint_fork',
+        ...(prepared.eligibility.classification !== 'pre_registered_planned_check' ? ['exploratory_or_repeat_holdout'] : []),
+        ...(!isLedgerAccountingComplete(ledger) ? ['incomplete_accounting'] : [])
+      ]
+      const evidenceBinding = buildEvidenceBinding({
+        candidateId: prepared.targetId,
+        candidateManifestHash: prepared.targetCandidate?.harnessSnapshot?.manifestHash ?? null,
+        baselineId: 'seed (fresh)',
+        baselineManifestHash: prepared.seedCandidate?.harnessSnapshot?.manifestHash ?? null,
+        baseContextHash: prepared.holdoutProtocolHash,
+        executionMode: 'checkpoint_fork',
+        split: 'holdout',
+        holdoutDatasetHash: prepared.holdoutDatasetHash,
+        roleCapabilitiesDigest: roleCapsNow.digest,
+        accountingComplete: isLedgerAccountingComplete(ledger),
+        verificationEligibility: prepared.eligibility.classification,
+        knownLimitations
+      })
 
       const verifiedAt = new Date().toISOString()
       const attemptSummary = {
@@ -3984,6 +4432,7 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         verificationEligibility: prepared.eligibility.classification,
         verificationEligibilityReasons: prepared.eligibility.reasons,
         candidateEligibility: prepared.candidateEligibility,
+        evidenceBinding,
         firstAttempt,
         latestAttempt: attemptSummary,
         historyIndexPath,
@@ -4025,6 +4474,10 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
       if (outPath) writeJsonAtomic(outPath, resolvedResult)
       writeAttemptsIndex(ledger, firstAttempt)
 
+      if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+      if (!ledger.settledAttemptIds.includes(prepared.attemptId)) {
+        ledger.settledAttemptIds.push(prepared.attemptId)
+      }
       ledger.holdout = result
       syncLedgerViews(dir, ledger)
       finalizeHoldoutDatasetAttempt({
@@ -4058,6 +4511,9 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
         withLedgerLock(dir, () => {
           const { ledger } = loadVaultLedger(dir)
           ensureVerificationState(ledger)
+          if (err?.code === 'STALE_RESERVATION_OWNER') return
+          const ownerState = checkStaleReservationOnSettle(ledger, prepared.reservationId, prepared.attemptId)
+          if (ownerState.status === 'already_settled') return
           let batchObservedUsd = 0
           if (prepared.verificationMode === 'within_total') {
             for (const item of pendingArms) {
@@ -4094,6 +4550,10 @@ export function verifyLedgerHoldout(archiveDir, holdoutInput, {
           }
           const firstAttempt = releaseAndBuildFirst(ledger, errSummary)
           ledger.holdoutHistory.push(errSummary)
+          if (!Array.isArray(ledger.settledAttemptIds)) ledger.settledAttemptIds = []
+          if (!ledger.settledAttemptIds.includes(prepared.attemptId)) {
+            ledger.settledAttemptIds.push(prepared.attemptId)
+          }
           writeJsonAtomic(join(prepared.vaultAttemptDir, 'attempt.json'), errSummary)
           writeJsonAtomic(join(prepared.hostAttemptDir, 'attempt.json'), errSummary)
           writeAttemptsIndex(ledger, firstAttempt)

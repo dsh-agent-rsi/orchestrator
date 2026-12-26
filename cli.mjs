@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { loadArchive, renderArchiveSummaryMd, resolveHoldoutForArchive, writeTextAtomic } from './archive.mjs'
+import { assessRoleCapabilities, enforceRequiredCapabilities } from './capabilities.mjs'
 import { ACTIONS, assertNonEmptyString, isPlainObject, loadCampaignConfig } from './config.mjs'
 import { discoverProjectTargets, discoverTargets } from './discover.mjs'
 import {
@@ -12,12 +13,14 @@ import {
   initLedger,
   queryLedger,
   readHostLedgerStatusFields,
+  reconcileLedger,
   registerCandidate,
   runEvalStep,
   verifyHoldout
 } from './ledger.mjs'
 import { runCampaign } from './loop.mjs'
 import {
+  detectSandboxBackend,
   runAgentInSandbox,
   sendControllerRpc,
   serveControllerStdio,
@@ -40,6 +43,7 @@ const HELP = `dsh-orchestrator (dsh-rsi-orchestrator) ${pkg.version}
   serve --archive <DIR> (--stdio | [--socket <PATH>]) [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
   agent-exec --archive <DIR> --command <CMD> [--timeout-ms N] [--sandbox-mode auto|bwrap|container|unsafe_local] [--replay-bin <BIN>] [--eval-bin <BIN>] [--reader-bin <BIN>]
   verify --archive <DIR> --holdout <FILE> [--candidate <ID>] [--out <FILE>] [--retry-attempt <ATTEMPT_ID>] [--quota-registry <FILE>] [--replay-bin <BIN>] [--eval-bin <BIN>] [--replay-timeout-ms N] [--eval-timeout-ms N]
+  reconcile --archive <DIR> [--reservation-id <ID>] [--resolution auto|release_unstarted|accept_unknown|replay_receipt] [--note <TEXT>] [--rebuild-projections] [--dry-run]
   status --archive <DIR> [--include-internal-errors]
   report --archive <DIR> [--out <FILE>]
   --json     Read one UTF-8 JSON request from stdin. See PROTOCOL.md.
@@ -74,6 +78,7 @@ const ALLOWED_KEYS_BY_ACTION = {
   serve: new Set(['action', 'archive', 'socket', 'stdio', ...TOOL_BIN_KEYS]),
   'agent-exec': new Set(['action', 'archive', 'command', 'timeoutMs', 'sandboxMode', 'env', ...TOOL_BIN_KEYS]),
   verify: new Set(['action', 'archive', 'holdout', 'candidate', 'out', 'retryAttempt', 'quotaRegistryPath', 'replayBin', 'evalBin', 'replayTimeoutMs', 'evalTimeoutMs']),
+  reconcile: new Set(['action', 'archive', 'reservationId', 'resolution', 'note', 'rebuildProjections', 'dryRun']),
   status: new Set(['action', 'archive', 'includeInternalErrors']),
   report: new Set(['action', 'archive', 'out'])
 }
@@ -166,6 +171,11 @@ export function parseArgs(args) {
       case '--require-isolation': req.requireIsolation = true; break
       case '--quota-registry': req.quotaRegistryPath = takeValue(rest, arg); break
       case '--retry-attempt': req.retryAttempt = takeValue(rest, arg); break
+      case '--reservation-id': req.reservationId = takeValue(rest, arg); break
+      case '--resolution': req.resolution = takeValue(rest, arg); break
+      case '--note': req.note = takeValue(rest, arg); break
+      case '--rebuild-projections': req.rebuildProjections = true; break
+      case '--dry-run': req.dryRun = true; break
       case '--reset-project-validation-quota': req.resetValidationQuota = true; break
       case '--socket': req.socket = takeValue(rest, arg); break
       case '--stdio': req.stdio = true; break
@@ -492,6 +502,26 @@ export function invoke(rawInput, { tools, agentContext = null } = {}) {
     }
   }
 
+  if (action === 'reconcile') {
+    if (agentContext?.isAgentChannel) {
+      throw new Error('Permission denied: action "reconcile" is restricted to the privileged host controller')
+    }
+    assertNonEmptyString(rawInput.archive, 'archive')
+    const result = reconcileLedger(rawInput.archive, {
+      ...(rawInput.reservationId !== undefined && { reservationId: rawInput.reservationId }),
+      ...(rawInput.resolution !== undefined && { resolution: rawInput.resolution }),
+      ...(rawInput.note !== undefined && { note: rawInput.note }),
+      ...(rawInput.rebuildProjections !== undefined && { rebuildProjections: Boolean(rawInput.rebuildProjections) }),
+      ...(rawInput.dryRun !== undefined && { dryRun: Boolean(rawInput.dryRun) })
+    })
+    return {
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/orchestrator',
+      action: 'reconcile',
+      ...result
+    }
+  }
+
   throw new Error(`Unsupported action: ${String(action)}`)
 }
 
@@ -560,11 +590,25 @@ export async function invokeAsync(rawInput, { tools } = {}) {
       throw new Error('Invalid command: expected non-empty string or string array')
     }
     const ctx = getLedgerSandboxContext(archiveDir)
+    const effectiveSandboxMode = rawInput.sandboxMode ?? ctx.sandboxMode
+    if (ctx.requiredCapabilities?.length > 0 && ctx.roleCapabilities) {
+      let effectiveCaps = ctx.roleCapabilities
+      if (rawInput.sandboxMode !== undefined) {
+        const detected = detectSandboxBackend(effectiveSandboxMode, { requireIsolation: Boolean(ctx.requireIsolation) })
+        effectiveCaps = assessRoleCapabilities({
+          sandboxInfo: detected,
+          executionMode: 'checkpoint_fork',
+          accountingComplete: ctx.roleCapabilities?.roles?.controller?.accounting_completeness?.status === 'verified',
+          vaultProtected: ctx.roleCapabilities?.roles?.controller?.holdout_isolation?.status === 'verified'
+        })
+      }
+      enforceRequiredCapabilities(effectiveCaps, ctx.requiredCapabilities)
+    }
     return runAgentInSandbox({
       archiveDir,
       workspaceDir: ctx.workspaceDir,
       ephemeral: ctx.workspaceMode === 'ephemeral',
-      sandboxMode: rawInput.sandboxMode ?? ctx.sandboxMode,
+      sandboxMode: effectiveSandboxMode,
       requireIsolation: Boolean(ctx.requireIsolation),
       maskedFiles: ctx.maskedFiles,
       command: rawInput.command,

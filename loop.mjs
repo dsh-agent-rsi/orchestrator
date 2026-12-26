@@ -519,6 +519,10 @@ function runTaskEvaluation({
     ...(task.maxSteps !== undefined && { maxSteps: task.maxSteps }),
     ...(task.maxTreeSteps !== undefined && { maxTreeSteps: task.maxTreeSteps }),
     ...(task.account !== undefined && { account: task.account }),
+    ...(config.orderPolicy !== undefined && { orderPolicy: config.orderPolicy }),
+    ...((config.orderPolicy === 'balanced_block' || config.orderSeed !== undefined) && {
+      orderSeed: `${config.orderSeed ?? config.campaign}:${task.id}`
+    }),
     repeats,
     variants: [
       { name: 'baseline', ...baselineVariant },

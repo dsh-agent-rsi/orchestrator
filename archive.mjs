@@ -650,6 +650,26 @@ export function renderArchiveSummaryMd(state, { archiveDir = null, outPath = nul
       )
     }
   }
+  if (state.roleCapabilities && typeof state.roleCapabilities === 'object') {
+    const rc = state.roleCapabilities
+    lines.push('', '## Runtime Capabilities & Isolation Gaps', '')
+    lines.push('| Role | Workspace | Holdout | Session Store | Network Egress | Credentials | Accounting |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |')
+    for (const [role, doms] of Object.entries(rc.roles ?? {})) {
+      lines.push(
+        `| ${fmtCell(role)} | ${fmtCell(doms.workspace_isolation?.status ?? 'unverified')} | ${fmtCell(doms.holdout_isolation?.status ?? 'unverified')} | ${fmtCell(doms.session_store_isolation?.status ?? 'unverified')} | ${fmtCell(doms.network_egress_control?.status ?? 'unverified')} | ${fmtCell(doms.credential_isolation?.status ?? 'unverified')} | ${fmtCell(doms.accounting_completeness?.status ?? 'unverified')} |`
+      )
+    }
+    if (Array.isArray(rc.unverifiedGaps) && rc.unverifiedGaps.length > 0) {
+      lines.push('', '**Unverified / Best-Effort Gaps:**', '')
+      for (const g of rc.unverifiedGaps) {
+        lines.push(`- \`${fmtCell(g.domain)}\` (\`${fmtCell(g.status)}\`, roles: ${(g.affectedRoles ?? []).map(r => `\`${fmtCell(r)}\``).join(', ')}): ${fmtCell(g.reason)}`)
+      }
+    }
+    if (rc.digest) {
+      lines.push('', `Capabilities digest: \`${fmtCell(rc.digest)}\``)
+    }
+  }
   const withReports = state.candidates.filter(c => c.reports && Object.keys(c.reports).length > 0)
   if (withReports.length > 0) {
     lines.push('', '## Reports', '')

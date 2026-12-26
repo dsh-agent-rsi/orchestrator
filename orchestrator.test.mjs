@@ -12,6 +12,8 @@ import {
   PREFLIGHT_WHEN,
   STOP_REASONS,
   admitCandidate,
+  assessRoleCapabilities,
+  attemptReceiptPath,
   compareParetoPair,
   computeParetoFrontier,
   createArchive,
@@ -19,6 +21,7 @@ import {
   detectSandboxBackend,
   diffCandidates,
   discoverTargets,
+  enforceRequiredCapabilities,
   exportCandidate,
   extractCandidateMetrics,
   getLedgerSandboxContext,
@@ -30,6 +33,7 @@ import {
   maxReplayCallsPerCandidate,
   probeBwrapAvailable,
   queryLedger,
+  reconcileLedger,
   registerCandidate,
   resolveHoldoutForArchive,
   runCampaign,
@@ -39,8 +43,10 @@ import {
   selectBestCandidate,
   selectParent,
   sendControllerRpc,
-  verifyHoldout
+  verifyHoldout,
+  writeAttemptReceipt
 } from './index.mjs'
+import { filterAgentRpcRequest } from './sandbox.mjs'
 import { isShellExecErrorStatus, resolveWin32Command } from './tools.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -6580,6 +6586,471 @@ test('regression (review): resetValidationQuota clears stale legacyQuotaKey, mod
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Increment B (orchestrator): orderPolicy preserves legacy hashes when omitted, updates baseContextHash for balanced_block, forwards orderSeed, and sanitizes validation scheduling', () => {
+  const dir = makeTempDir('dsh-orch-inc-b-')
+  try {
+    const spec = join(dir, 'spec.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    required: true\n    field: finalText\n    equals: OK\n', 'utf8')
+    const baseCfgObj = {
+      version: 1,
+      campaign: 'inc-b',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 's1', sessionId: 'ss1', turn: 1, spec }],
+      validation: { tasks: [{ id: 'v-secret-1', sessionId: 'vs1', turn: 1, spec }], repeats: 2 },
+      repeats: 2,
+      budget: { maxCandidates: 5, maxReplayCalls: 10, maxValidationCalls: 2 },
+      sandbox: { mode: 'unsafe_local' }
+    }
+    const cfgLegacy = loadCampaignConfig(baseCfgObj)
+    const cfgBalanced = loadCampaignConfig({ ...baseCfgObj, orderPolicy: 'balanced_block', orderSeed: 'my-seed' })
+    assert.equal(cfgLegacy.configHash, cfgBalanced.configHash)
+    assert.equal('orderPolicy' in cfgLegacy.config, false)
+
+    const archLegacy = join(dir, 'arch-legacy')
+    const archBal = join(dir, 'arch-bal')
+    const initLegacy = initLedger(cfgLegacy, { archiveDir: archLegacy, workspaceMode: 'ephemeral' })
+    const initBal = initLedger(cfgBalanced, { archiveDir: archBal, workspaceMode: 'ephemeral' })
+    assert.notEqual(initLegacy.state.canonicalSearchContextHash, initBal.state.canonicalSearchContextHash)
+
+    registerCandidate(archBal, { name: 'c1', variant: { system: 'c1' } })
+    const evalCli = resolve(here, '..', 'eval', 'cli.mjs')
+    const seenReqs = []
+    let seq = 0
+    const tools = {
+      runReplayJson: req => {
+        seenReqs.push(req)
+        const arms = req.variants.map(v => ({
+          name: `${v.name}-1`, group: v.name, repeat: 1, id: `a-${++seq}`, resultId: `r-${seq}`,
+          model: 'm', status: 'completed', finalText: 'OK', steps: 1,
+          usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 },
+          tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 } },
+          subagents: { count: 0, accountingComplete: true }
+        }))
+        return {
+          schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: req.repeats,
+          scheduling: { orderPolicy: req.orderPolicy, orderSeed: req.orderSeed, baselineGroup: 'baseline', plannedOrder: ['baseline', 'c1'], actualOrder: ['c1', 'baseline'], positionCounts: {}, blockBalanceComplete: true },
+          arms
+        }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+
+    const searchOut = runEvalStep(archBal, { candidateId: 'c1', split: 'search' }, { tools })
+    assert.equal(seenReqs[0].orderPolicy, 'balanced_block')
+    assert.equal(seenReqs[0].orderSeed, 'my-seed:s1')
+    assert.equal(searchOut.experiment.scheduling.s1.orderPolicy, 'balanced_block')
+
+    const valOut = runEvalStep(archBal, { candidateId: 'c1', split: 'validation' }, { tools })
+    assert.equal(seenReqs[1].orderPolicy, 'balanced_block')
+    assert.equal(seenReqs[1].orderSeed, 'my-seed:v-secret-1')
+    assert.equal('scheduling' in valOut.experiment, false)
+    const pubVal = readFileSync(join(archBal, 'public', 'experiments', valOut.experiment.id, 'experiment.json'), 'utf8')
+    assert.equal(pubVal.includes('v-secret-1'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Increment A (A1-A5): crash recovery, conservative hold, accept_unknown accounting taint, idempotent receipt replay, projection rebuild, live owner guard, and RPC boundary', () => {
+  const dir = makeTempDir('dsh-orch-inc-a-')
+  try {
+    const spec = join(dir, 'spec.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    required: true\n    field: finalText\n    equals: OK\n', 'utf8')
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'inc-a',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      validation: { tasks: [{ id: 'v-hidden', sessionId: 'vs1', turn: 1, spec }], repeats: 1 },
+      pricing: { m: { input_miss: 1000, output: 1000 } },
+      budget: { maxCandidates: 5, maxReplayCalls: 1, maxValidationCalls: 2 },
+      sandbox: { mode: 'unsafe_local' }
+    })
+
+    // A1: dead reserved reservation auto-releases on resume, validation quota is NOT refunded
+    const arch1 = join(dir, 'arch-a1')
+    initLedger(cfg, { archiveDir: arch1, workspaceMode: 'ephemeral' })
+    const l1Path = join(arch1, 'vault', 'ledger.json')
+    const l1 = JSON.parse(readFileSync(l1Path, 'utf8'))
+    l1.validationQuota.usedCalls = 1
+    l1.validationQuota.remainingCalls = 1
+    l1.budget.activeReservations.push({
+      id: 'res-dead-reserved', attemptId: 'exp-0001', experimentId: 'exp-0001', kind: 'eval_step',
+      dispatchState: 'reserved', ownerPid: 999999, candidateId: 'c1', split: 'validation',
+      replayCalls: 1, arms: 2, tokens: 0, usd: 0, createdAt: new Date().toISOString()
+    })
+    writeFileSync(l1Path, JSON.stringify(l1, null, 2), 'utf8')
+    const res1 = initLedger(cfg, { archiveDir: arch1, resume: true })
+    assert.equal(res1.state.budget.reserved.activeCount, 0)
+    assert.equal(res1.state.budget.remaining.replayCalls, 1)
+    assert.equal(res1.state.validationQuota.usedCalls, 1)
+    assert.equal(res1.reconciliation.actions[0].action, 'released_unstarted')
+
+    // A2: dead dispatched reservation holds budget as pending_reconciliation until accept_unknown
+    const arch2 = join(dir, 'arch-a2')
+    initLedger(cfg, { archiveDir: arch2, workspaceMode: 'ephemeral' })
+    const l2Path = join(arch2, 'vault', 'ledger.json')
+    const l2 = JSON.parse(readFileSync(l2Path, 'utf8'))
+    l2.budget.activeReservations.push({
+      id: 'res-dead-disp', attemptId: 'exp-0002', experimentId: 'exp-0002', kind: 'eval_step',
+      dispatchState: 'dispatched', ownerPid: 999999, candidateId: 'c1', split: 'search',
+      replayCalls: 1, arms: 2, tokens: 100, usd: 0.1, createdAt: new Date().toISOString()
+    })
+    writeFileSync(l2Path, JSON.stringify(l2, null, 2), 'utf8')
+    const res2 = initLedger(cfg, { archiveDir: arch2, resume: true })
+    assert.equal(res2.state.budget.remaining.replayCalls, 0)
+    assert.equal(res2.state.budget.reserved.pendingReconciliationCount, 1)
+    const rec2 = reconcileLedger(arch2, { reservationId: 'res-dead-disp', resolution: 'accept_unknown', note: 'host audit' })
+    assert.equal(rec2.actions[0].action, 'reconciled_unknown_usage')
+    assert.equal(rec2.budget.remaining.replayCalls, 1)
+    const l2After = JSON.parse(readFileSync(l2Path, 'utf8'))
+    assert.equal(l2After.budget.tokenAccountingComplete, false)
+    assert.equal(l2After.cost.accountingComplete, false)
+    assert.ok(l2After.cost.untrackedSources.includes('reconciled_unknown_usage'))
+    assert.ok(l2After.reconciliationHistory.some(h => h.resolution === 'accept_unknown'))
+    // Must stay incomplete even after another syncLedgerViews/resume
+    const res2After = initLedger(cfg, { archiveDir: arch2, resume: true })
+    assert.equal(res2After.state.cost.accountingComplete, false)
+
+    // A3: receipt_recorded replays idempotently; duplicate reconcile never double-charges
+    const arch3 = join(dir, 'arch-a3')
+    const cfg3 = loadCampaignConfig({ ...cfg.config, budget: { maxCandidates: 5, maxReplayCalls: 5 } })
+    initLedger(cfg3, { archiveDir: arch3, workspaceMode: 'ephemeral' })
+    const l3Path = join(arch3, 'vault', 'ledger.json')
+    const l3 = JSON.parse(readFileSync(l3Path, 'utf8'))
+    l3.budget.activeReservations.push({
+      id: 'res-rcpt', attemptId: 'exp-0003', experimentId: 'exp-0003', kind: 'eval_step',
+      dispatchState: 'receipt_recorded', ownerPid: 999999, candidateId: 'c1', split: 'search',
+      replayCalls: 1, arms: 2, tokens: 50, usd: 0.05, createdAt: new Date().toISOString()
+    })
+    writeFileSync(l3Path, JSON.stringify(l3, null, 2), 'utf8')
+    writeAttemptReceipt(arch3, 'exp-0003', {
+      kind: 'eval_step', experimentId: 'exp-0003', candidateId: 'c1', baselineId: 'seed', split: 'search',
+      actualReplayCalls: 1, actualArms: 2, actualTokens: 50, observedUsd: 0.05, completedTaskCount: 1, repeats: 1, expStatus: 'completed'
+    })
+    const rec3a = reconcileLedger(arch3, { resolution: 'auto' })
+    assert.equal(rec3a.actions[0].action, 'replayed_receipt')
+    assert.equal(rec3a.budget.settled.replayCalls, 1)
+    assert.equal(rec3a.budget.settled.totalTokens, 50)
+    assert.equal(rec3a.budget.settled.costUsd, 0.05)
+    // Re-add dangling reservation for same attemptId and reconcile again -> deduped, no double charge!
+    const l3b = JSON.parse(readFileSync(l3Path, 'utf8'))
+    l3b.budget.activeReservations.push({
+      id: 'res-rcpt-dup', attemptId: 'exp-0003', experimentId: 'exp-0003', kind: 'eval_step',
+      dispatchState: 'receipt_recorded', ownerPid: 999999, candidateId: 'c1', split: 'search',
+      replayCalls: 1, arms: 2, tokens: 50, usd: 0.05, createdAt: new Date().toISOString()
+    })
+    writeFileSync(l3Path, JSON.stringify(l3b, null, 2), 'utf8')
+    const rec3b = reconcileLedger(arch3, { resolution: 'auto' })
+    assert.equal(rec3b.actions[0].action, 'deduped_already_settled')
+    assert.equal(rec3b.budget.settled.replayCalls, 1)
+    assert.equal(rec3b.budget.settled.experiments, 1)
+
+    // A4: rebuild missing/stale public/state.json and summary.md from vault/ledger.json without leaking validation/holdout
+    rmSync(join(arch3, 'public', 'state.json'), { force: true })
+    rmSync(join(arch3, 'summary.md'), { force: true })
+    const rec4 = reconcileLedger(arch3, { rebuildProjections: true })
+    assert.equal(rec4.projectionsRebuilt, true)
+    const rebuiltPub = JSON.parse(readFileSync(join(arch3, 'public', 'state.json'), 'utf8'))
+    const rebuiltVault = JSON.parse(readFileSync(l3Path, 'utf8'))
+    assert.equal(rebuiltPub.sourceCommitSeq, rebuiltVault.commitSeq)
+    assert.ok(existsSync(join(arch3, 'summary.md')))
+    assert.equal(JSON.stringify(rebuiltPub).includes('v-hidden'), false)
+
+    // A5: live PID reservation is skipped; RPC channel blocks reconcile; host CLI works
+    const l3c = JSON.parse(readFileSync(l3Path, 'utf8'))
+    l3c.budget.activeReservations.push({
+      id: 'res-live', attemptId: 'exp-0009', experimentId: 'exp-0009', kind: 'eval_step',
+      dispatchState: 'reserved', ownerPid: process.pid, candidateId: 'c1', split: 'search',
+      replayCalls: 1, arms: 2, tokens: 0, usd: 0, createdAt: new Date().toISOString()
+    })
+    writeFileSync(l3Path, JSON.stringify(l3c, null, 2), 'utf8')
+    const rec5 = reconcileLedger(arch3, { resolution: 'auto' })
+    assert.equal(rec5.actions[0].action, 'skipped_live_owner')
+    assert.equal(rec5.budget.reserved.activeCount, 1)
+    assert.throws(() => filterAgentRpcRequest({ action: 'reconcile', archive: arch3 }), /Permission denied/i)
+    const cliOut = invoke({ action: 'reconcile', archive: arch3, dryRun: true })
+    assert.equal(cliOut.action, 'reconcile')
+    assert.equal(cliOut.dryRun, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Increment D (D1-D4): four-role capabilities matrix, strict CAPABILITY_REQUIRED pre-exec rejection, evidenceBinding, and exploratory gaps disclosure', () => {
+  const dir = makeTempDir('dsh-orch-inc-d-')
+  try {
+    const spec = join(dir, 'spec.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    required: true\n    field: finalText\n    equals: OK\n', 'utf8')
+    const regPath = join(dir, 'reg.json')
+
+    // D2: strict requiredCapabilities fails closed with CAPABILITY_REQUIRED pre-exec (zero budget spent)
+    const strictCfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'inc-d-strict',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 5, maxReplayCalls: 4 },
+      sandbox: { mode: 'unsafe_local', requiredCapabilities: ['network_egress_control'], quotaRegistryPath: regPath }
+    })
+    assert.throws(
+      () => initLedger(strictCfg, { archiveDir: join(dir, 'arch-strict'), workspaceMode: 'ephemeral' }),
+      err => err.code === 'CAPABILITY_REQUIRED' && Array.isArray(err.missingCapabilities) && err.missingCapabilities.length > 0
+    )
+
+    // D1 + D3 + D4: exploratory mode runs smoothly while disclosing all 4 roles, 6 domains, unverifiedGaps, and evidenceBinding
+    const expCfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'inc-d-exp',
+      project: 'p-inc-d',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 5, maxReplayCalls: 6 },
+      sandbox: { mode: 'unsafe_local', quotaRegistryPath: regPath }
+    })
+    const arch = join(dir, 'arch-exp')
+    const initRes = initLedger(expCfg, { archiveDir: arch, workspaceMode: 'ephemeral' })
+    const rc = initRes.state.roleCapabilities
+    assert.deepEqual(Object.keys(rc.roles).sort(), ['candidate_sandbox', 'controller', 'evaluator', 'research_agent'])
+    assert.ok(rc.unverifiedGaps.length > 0)
+    assert.match(rc.digest, /^sha256:/)
+
+    const overview = queryLedger(arch, { view: 'overview' })
+    assert.equal(overview.roleCapabilities.digest, rc.digest)
+    const summaryMd = readFileSync(join(arch, 'summary.md'), 'utf8')
+    assert.ok(summaryMd.includes('## Runtime Capabilities & Isolation Gaps'))
+    assert.ok(summaryMd.includes('network_egress_control'))
+
+    registerCandidate(arch, { name: 'c1', variant: { system: 'c1' } })
+    const evalCli = resolve(here, '..', 'eval', 'cli.mjs')
+    let seq = 0
+    const tools = {
+      runReplayJson: req => {
+        const arms = req.variants.map(v => ({
+          name: `${v.name}-1`, group: v.name, repeat: 1, id: `da-${++seq}`, resultId: `dr-${seq}`,
+          model: 'm', status: 'completed', finalText: 'OK', steps: 1,
+          usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 },
+          tree: { steps: 1, usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, reasoningTokens: 0 } },
+          subagents: { count: 0, accountingComplete: true }
+        }))
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+    const stepOut = runEvalStep(arch, { candidateId: 'c1', split: 'search' }, { tools })
+    assert.equal(stepOut.experiment.evidenceBinding.roleCapabilitiesDigest, rc.digest)
+    assert.equal('holdoutDatasetHash' in stepOut.experiment.evidenceBinding, false)
+
+    const holdoutObj = {
+      version: 1,
+      project: 'p-inc-d',
+      tasks: [{ id: 'h1', sessionId: 'hs1', turn: 1, spec }],
+      repeats: 1,
+      admission: { mode: 'pass', requireAggregatePass: true }
+    }
+    const vRes = verifyHoldout(arch, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: regPath })
+    assert.equal(vRes.evidenceBinding.split, 'holdout')
+    assert.ok(vRes.evidenceBinding.holdoutDatasetHash)
+    const pubStateRaw = readFileSync(join(arch, 'public', 'state.json'), 'utf8')
+    assert.equal(pubStateRaw.includes(vRes.evidenceBinding.holdoutDatasetHash), false)
+    assert.equal(pubStateRaw.includes('hs1'), false)
+
+    // Inject requiredCapabilities into ledger after init -> runEvalStep and verifyHoldout fail pre-exec with 0 extra calls
+    const lPath = join(arch, 'vault', 'ledger.json')
+    const lObj = JSON.parse(readFileSync(lPath, 'utf8'))
+    const callsBefore = lObj.budget.settled.replayCalls
+    lObj.config.sandbox.requiredCapabilities = ['network_egress_control']
+    writeFileSync(lPath, JSON.stringify(lObj, null, 2), 'utf8')
+    assert.throws(() => runEvalStep(arch, { candidateId: 'c1', split: 'search' }, { tools }), err => err.code === 'CAPABILITY_REQUIRED')
+    assert.throws(() => verifyHoldout(arch, holdoutObj, { candidateId: 'c1', tools, quotaRegistryPath: regPath }), err => err.code === 'CAPABILITY_REQUIRED')
+    const lAfter = JSON.parse(readFileSync(lPath, 'utf8'))
+    assert.equal(lAfter.budget.settled.replayCalls, callsBefore)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Review fixes: container unsupported status, agent-exec sandboxMode override, receipt settlement fields, additional Holdout taint isolation, and orphan receipt prevention', async () => {
+  const dir = makeTempDir('dsh-orch-rev-fix-')
+  try {
+    // 1. Unimplemented container backend for checkpoint_fork is unsupported (never verified)
+    const containerCaps = assessRoleCapabilities({
+      sandboxInfo: { backend: 'container', isolationLevel: 'container' },
+      executionMode: 'checkpoint_fork',
+      accountingComplete: true,
+      vaultProtected: true
+    })
+    assert.equal(containerCaps.roles.research_agent.workspace_isolation.status, 'unsupported')
+    assert.equal(containerCaps.roles.research_agent.holdout_isolation.status, 'unsupported')
+    assert.equal(containerCaps.roles.candidate_sandbox.workspace_isolation.status, 'unsupported')
+    assert.throws(
+      () => enforceRequiredCapabilities(containerCaps, ['research_agent.holdout_isolation']),
+      err => err?.code === 'CAPABILITY_REQUIRED'
+    )
+
+    const spec = join(dir, 'spec.yaml')
+    writeFileSync(spec, 'version: 1\nevaluators:\n  - id: ok\n    type: metric\n    required: true\n    field: finalText\n    equals: OK\n', 'utf8')
+    const cfg = loadCampaignConfig({
+      version: 1,
+      campaign: 'rev-fix',
+      autonomous: true,
+      seedVariant: { system: 'seed', model: 'm' },
+      tasks: [{ id: 't1', sessionId: 's1', turn: 1, spec }],
+      budget: { maxCandidates: 5, maxReplayCalls: 5, verification: { mode: 'additional', maxReplayCalls: 2 } },
+      sandbox: { mode: 'unsafe_local' }
+    })
+
+    // 2. agent-exec --sandbox-mode unsafe_local override is re-assessed against requiredCapabilities
+    const archExec = join(dir, 'arch-exec')
+    initLedger(cfg, { archiveDir: archExec, workspaceMode: 'ephemeral' })
+    const lExecPath = join(archExec, 'vault', 'ledger.json')
+    const lExec = JSON.parse(readFileSync(lExecPath, 'utf8'))
+    lExec.config.sandbox.requiredCapabilities = ['research_agent.holdout_isolation']
+    // Simulate a persisted bwrap capability matrix so only re-assessment on override catches unsafe_local
+    lExec.roleCapabilities = assessRoleCapabilities({
+      sandboxInfo: { backend: 'bwrap', isolationLevel: 'bwrap_namespace' },
+      executionMode: 'checkpoint_fork',
+      accountingComplete: true,
+      vaultProtected: true
+    })
+    writeFileSync(lExecPath, JSON.stringify(lExec, null, 2), 'utf8')
+    await assert.rejects(
+      () => invokeAsync({ action: 'agent-exec', archive: archExec, sandboxMode: 'unsafe_local', command: ['echo', 'nope'] }),
+      err => err?.code === 'CAPABILITY_REQUIRED'
+    )
+
+    // 3. eval_step receipt replay uses replayArms (not calls) and resets consecutiveErrors on completed
+    const archRcpt = join(dir, 'arch-rcpt')
+    initLedger(cfg, { archiveDir: archRcpt, workspaceMode: 'ephemeral' })
+    const lRcptPath = join(archRcpt, 'vault', 'ledger.json')
+    const lRcpt = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    lRcpt.budget.settled.consecutiveErrors = 3
+    lRcpt.budget.activeReservations.push({
+      id: 'res-eval-ok', attemptId: 'exp-0010', experimentId: 'exp-0010', kind: 'eval_step',
+      dispatchState: 'receipt_recorded', ownerPid: 999999, candidateId: 'c1', split: 'search',
+      replayCalls: 1, arms: 2, tokens: 40, usd: 0.04, createdAt: new Date().toISOString()
+    })
+    writeFileSync(lRcptPath, JSON.stringify(lRcpt, null, 2), 'utf8')
+    writeAttemptReceipt(archRcpt, 'exp-0010', {
+      kind: 'eval_step', experimentId: 'exp-0010', candidateId: 'c1', baselineId: 'seed', split: 'search',
+      actualReplayCalls: 1, actualArms: 2, actualTokens: 40, observedUsd: 0.04, completedTaskCount: 1, repeats: 1, expStatus: 'completed'
+    })
+    reconcileLedger(archRcpt, { resolution: 'auto' })
+    const lRcptAfter = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    assert.equal(lRcptAfter.budget.settled.consecutiveErrors, 0)
+    assert.equal(lRcptAfter.cost.buckets.subjectCandidate.replayArms, 2)
+    assert.equal('calls' in lRcptAfter.cost.buckets.subjectCandidate, false)
+    assert.equal(lRcptAfter.cost.buckets.subjectCandidate.estimatedUsd, 0.04)
+    assert.equal(lRcptAfter.cost.buckets.subjectCandidate.observedFloorUsd, 0.04)
+
+    // 4. within_total Holdout receipt replay credits subjectCandidate and finalizes quota registry
+    const regPath = join(dir, 'holdout-rcpt-reg.json')
+    writeFileSync(regPath, JSON.stringify({
+      schemaVersion: 1,
+      quotas: {},
+      holdoutDatasets: {
+        'proj:ds': {
+          completedAttempts: 0,
+          abortedAttempts: 0,
+          attempts: [{ attemptId: 'attempt-0099', archiveDir: resolve(archRcpt), status: 'running', verificationEligibility: 'pending' }]
+        }
+      }
+    }, null, 2), 'utf8')
+    const lHold = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    lHold.verificationBudget.activeReservations.push({
+      id: 'res-hold-wt', attemptId: 'attempt-0099', kind: 'holdout', mode: 'within_total',
+      dispatchState: 'receipt_recorded', ownerPid: 999999, candidateId: 'c1',
+      replayCalls: 1, arms: 2, tokens: 20, usd: 0.02, createdAt: new Date().toISOString()
+    })
+    writeFileSync(lRcptPath, JSON.stringify(lHold, null, 2), 'utf8')
+    writeAttemptReceipt(archRcpt, 'attempt-0099', {
+      kind: 'holdout', attemptId: 'attempt-0099', candidateId: 'c1', verificationMode: 'within_total',
+      verificationEligibility: 'pre_registered_planned_check', status: 'admitted',
+      actualReplayCalls: 1, actualArms: 2, actualTokens: 20, observedUsd: 0.02,
+      quotaRegistryPath: regPath, registryKey: 'proj:ds', archiveDir: archRcpt
+    })
+    reconcileLedger(archRcpt, { resolution: 'auto' })
+    const lHoldAfter = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    assert.equal(lHoldAfter.cost.buckets.subjectCandidate.replayArms, 4)
+    assert.equal(lHoldAfter.cost.buckets.subjectCandidate.estimatedUsd, 0.06)
+    const regAfter = JSON.parse(readFileSync(regPath, 'utf8'))
+    assert.equal(regAfter.holdoutDatasets['proj:ds'].attempts[0].status, 'admitted')
+    assert.equal(regAfter.holdoutDatasets['proj:ds'].completedAttempts, 1)
+
+    // 5. accept_unknown on mode='additional' Holdout only taints verificationBudget, NOT public Search cost
+    const lAdd = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    const costCompleteBefore = lAdd.cost.accountingComplete
+    const untrackedBefore = [...lAdd.cost.untrackedSources]
+    lAdd.verificationBudget.activeReservations.push({
+      id: 'res-hold-add', attemptId: 'attempt-0100', kind: 'holdout', mode: 'additional',
+      dispatchState: 'dispatched', ownerPid: 999999, candidateId: 'c1',
+      replayCalls: 1, arms: 2, tokens: 10, usd: 0.01, createdAt: new Date().toISOString()
+    })
+    writeFileSync(lRcptPath, JSON.stringify(lAdd, null, 2), 'utf8')
+    reconcileLedger(archRcpt, { reservationId: 'res-hold-add', resolution: 'accept_unknown', note: 'isolated taint' })
+    const lAddAfter = JSON.parse(readFileSync(lRcptPath, 'utf8'))
+    assert.equal(lAddAfter.verificationBudget.accountingComplete, false)
+    assert.equal(lAddAfter.budget.tokenAccountingComplete, true)
+    assert.equal(lAddAfter.cost.accountingComplete, costCompleteBefore)
+    assert.deepEqual(lAddAfter.cost.untrackedSources, untrackedBefore)
+    const pubAdd = JSON.parse(readFileSync(join(archRcpt, 'public', 'state.json'), 'utf8'))
+    assert.equal(pubAdd.cost.accountingComplete, costCompleteBefore)
+    assert.equal(pubAdd.cost.untrackedSources.includes('reconciled_unknown_usage'), false)
+
+    // 6. Stale reservation reconciled mid-flight throws STALE_RESERVATION_OWNER without leaving an orphan receipt
+    const archStale = join(dir, 'arch-stale')
+    initLedger(cfg, { archiveDir: archStale, workspaceMode: 'ephemeral' })
+    registerCandidate(archStale, { name: 'c1', variant: { system: 'c1' } })
+    const evalCli = resolve(here, '..', 'eval', 'cli.mjs')
+    let staleExpId = null
+    const staleTools = {
+      runReplayJson: req => {
+        // Simulate host reconciling away the active reservation mid-flight
+        const lp = join(archStale, 'vault', 'ledger.json')
+        const lo = JSON.parse(readFileSync(lp, 'utf8'))
+        staleExpId = lo.budget.activeReservations[0]?.experimentId
+        lo.budget.activeReservations = []
+        writeFileSync(lp, JSON.stringify(lo, null, 2), 'utf8')
+        const arms = req.variants.map((v, i) => ({
+          name: `${v.name}-1`, group: v.name, repeat: 1, id: `sa-${i}`, resultId: `sr-${i}`,
+          model: 'm', status: 'completed', finalText: 'OK', steps: 1,
+          usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 },
+          tree: { steps: 1, usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 } },
+          subagents: { count: 0, accountingComplete: true }
+        }))
+        return { schemaVersion: 1, producer: 'dsh-agent-rsi/replay', action: 'compare', parent: req.id, repeats: 1, arms }
+      },
+      runEvalJson: input => {
+        const res = spawnSync(process.execPath, [evalCli, '--json'], { input: JSON.stringify(input), encoding: 'utf8' })
+        if (res.status !== 0) throw new Error(res.stdout + res.stderr)
+        return JSON.parse(res.stdout)
+      }
+    }
+    assert.throws(
+      () => runEvalStep(archStale, { candidateId: 'c1', split: 'search' }, { tools: staleTools }),
+      err => err?.code === 'STALE_RESERVATION_OWNER'
+    )
+    assert.ok(staleExpId)
+    assert.equal(existsSync(attemptReceiptPath(archStale, staleExpId)), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
 
 
 

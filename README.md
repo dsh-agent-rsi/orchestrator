@@ -125,6 +125,8 @@ See the full [JSON v1 & campaign config contract](PROTOCOL.md) (or [中文协议
 npm test
 ```
 
+Additive `schemaVersion: 1` controls include optional `orderPolicy: "fixed" | "balanced_block"` / `orderSeed`, host-only `reconcile` crash recovery and projection rebuild (`reconcile.mjs`, `vault/receipts/`, `commitSeq`/`sourceCommitSeq`, `--rebuild-projections`), four-role `roleCapabilities` with optional strict `sandbox.requiredCapabilities` (`CAPABILITY_REQUIRED`), and `evidenceBinding` (sanitized in `public/`, retaining `holdoutDatasetHash` strictly in vault/host `verification.json`). See [PROTOCOL.md](PROTOCOL.md) and [DESIGN.md](DESIGN.md).
+
 ## License
 
 [MIT](./LICENSE)

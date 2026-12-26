@@ -14,6 +14,7 @@ export {
   EXPERIMENT_SPLITS,
   ISOLATION_LEVELS,
   MODEL_CONSISTENCY_STATUSES,
+  ORDER_POLICIES,
   PREFLIGHT_FORMATS,
   PREFLIGHT_WHEN,
   PROJECT_ID_RE,
@@ -85,11 +86,31 @@ export {
   initLedger,
   queryLedger,
   readHostLedgerStatusFields,
+  reconcileLedger,
   registerCandidate,
   runEvalStep,
   verifyHoldout,
   verifyLedgerHoldout
 } from './ledger.mjs'
+export {
+  CAPABILITY_DOMAINS,
+  CAPABILITY_ROLES,
+  CAPABILITY_STATUSES,
+  assessRoleCapabilities,
+  buildEvidenceBinding,
+  enforceRequiredCapabilities,
+  sanitizeEvidenceBindingForPublic,
+  validateRequiredCapabilities
+} from './capabilities.mjs'
+export {
+  RECONCILE_RESOLUTIONS,
+  RESERVATION_DISPATCH_STATES,
+  attemptReceiptPath,
+  isReservationOwnerAlive,
+  readAttemptReceipt,
+  reconcileLedgerState,
+  writeAttemptReceipt
+} from './reconcile.mjs'
 export {
   buildBwrapArgs,
   buildSanitizedEnv,

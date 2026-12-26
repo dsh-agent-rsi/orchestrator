@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { validateRequiredCapabilities } from './capabilities.mjs'
 
 export const ACTIONS = Object.freeze([
   'validate',
@@ -17,7 +18,8 @@ export const ACTIONS = Object.freeze([
   'diff-candidates',
   'export',
   'serve',
-  'agent-exec'
+  'agent-exec',
+  'reconcile'
 ])
 export const AGENT_ALLOWED_ACTIONS = Object.freeze(['register', 'eval-step', 'query', 'diff-candidates'])
 export const TARGET_MODES = Object.freeze(['root', 'subagent'])
@@ -36,6 +38,7 @@ export const SANDBOX_MODES = Object.freeze(['auto', 'bwrap', 'container', 'unsaf
 export const ISOLATION_LEVELS = Object.freeze(['bwrap_namespace', 'container', 'process_untrusted'])
 export const EXPERIMENT_SPLITS = Object.freeze(['search', 'validation'])
 export const EXECUTION_MODES = Object.freeze(['checkpoint_fork', 'fresh_episode'])
+export const ORDER_POLICIES = Object.freeze(['fixed', 'balanced_block'])
 export const COMPARABILITY_LEVELS = Object.freeze(['canonical_full', 'subset_paired', 'insufficient_evidence', 'incomparable'])
 export const QUERY_VIEWS = Object.freeze(['overview', 'candidates', 'experiments', 'runs', 'tasks_matrix', 'budget'])
 export const DIFF_SCOPES = Object.freeze(['both', 'contemporaneous', 'historical'])
@@ -98,7 +101,9 @@ const TOP_KEYS = new Set([
   'pricing',
   'workspace',
   'sandbox',
-  'verificationPlan'
+  'verificationPlan',
+  'orderPolicy',
+  'orderSeed'
 ])
 const TASK_KEYS = new Set(['id', 'sessionId', 'at', 'turn', 'store', 'spec', 'maxSteps', 'maxTreeSteps', 'account', 'targetMode'])
 const CANDIDATE_KEYS = new Set(['name', 'hypothesis', 'parentId', 'parentIds', 'variant'])
@@ -164,7 +169,7 @@ const VERIFICATION_PLAN_KEYS = new Set([
 ])
 export const VERIFICATION_TARGET_RULES = Object.freeze(['best_admitted', 'explicit_candidate'])
 const WORKSPACE_KEYS = new Set(['mode', 'dir', 'inheritFrom'])
-const SANDBOX_KEYS = new Set(['mode', 'requireIsolation', 'quotaRegistryPath', 'containerImage'])
+const SANDBOX_KEYS = new Set(['mode', 'requireIsolation', 'quotaRegistryPath', 'containerImage', 'requiredCapabilities'])
 const VARIANT_KEY_SET = new Set(VARIANT_FIELDS)
 
 export function isPlainObject(value) {
@@ -404,11 +409,15 @@ function validateSandboxConfig(rawSandbox, { baseDir }) {
   const containerImage = rawSandbox.containerImage !== undefined
     ? assertNonEmptyString(rawSandbox.containerImage, 'sandbox.containerImage')
     : undefined
+  const requiredCapabilities = rawSandbox.requiredCapabilities !== undefined
+    ? validateRequiredCapabilities(rawSandbox.requiredCapabilities, 'sandbox.requiredCapabilities')
+    : undefined
   return {
     mode,
     ...(rawSandbox.requireIsolation !== undefined && { requireIsolation: rawSandbox.requireIsolation }),
     ...(quotaRegistryPath !== undefined && { quotaRegistryPath }),
-    ...(containerImage !== undefined && { containerImage })
+    ...(containerImage !== undefined && { containerImage }),
+    ...(requiredCapabilities !== undefined && { requiredCapabilities })
   }
 }
 
@@ -517,6 +526,12 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
   const baselineMode = raw.baselineMode !== undefined
     ? assertEnum(raw.baselineMode, BASELINE_MODES, 'baselineMode')
     : 'seed'
+  const orderPolicy = raw.orderPolicy !== undefined
+    ? assertEnum(raw.orderPolicy, ORDER_POLICIES, 'orderPolicy')
+    : undefined
+  const orderSeed = raw.orderSeed !== undefined
+    ? assertNonEmptyString(raw.orderSeed, 'orderSeed')
+    : undefined
 
   const admission = validateAdmission(raw.admission, 'admission')
   const aggregateConfig = validateAggregateConfigField(raw.aggregateConfig, baseDir, 'aggregateConfig')
@@ -691,6 +706,8 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     ...(workspace !== undefined && { workspace }),
     ...(sandbox !== undefined && { sandbox }),
     ...(verificationPlan !== undefined && { verificationPlan }),
+    ...(orderPolicy !== undefined && { orderPolicy }),
+    ...(orderSeed !== undefined && { orderSeed }),
     reports,
     budget
   }
@@ -705,6 +722,8 @@ export function validateCampaignConfig(raw, { baseDir = process.cwd(), configPat
     workspace: _workspace,
     sandbox: _sandbox,
     verificationPlan: _verificationPlan,
+    orderPolicy: _orderPolicy,
+    orderSeed: _orderSeed,
     ...hashableConfig
   } = config
   return {

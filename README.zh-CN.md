@@ -125,6 +125,8 @@ dsh-orchestrator report --archive ./archive
 npm test
 ```
 
+`schemaVersion: 1` 增量能力包括：可选 `orderPolicy: "fixed" | "balanced_block"` / `orderSeed`、宿主机专用 `reconcile` 崩溃恢复与投影重建（`reconcile.mjs`、`vault/receipts/`、`commitSeq`/`sourceCommitSeq`、`--rebuild-projections`）、四角色 `roleCapabilities` 与可选严格 `sandbox.requiredCapabilities`（`CAPABILITY_REQUIRED`），以及 `evidenceBinding`（`public/` 自动脱敏，仅在 vault/宿主机 `verification.json` 中保留 `holdoutDatasetHash`）。详见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md) 与 [DESIGN.md](DESIGN.md)。
+
 ## 许可
 
 [MIT](./LICENSE)
